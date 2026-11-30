@@ -1,0 +1,138 @@
+.forward-modal-backdrop {
+  backdrop-filter: none;
+}
+
+.forward-modal-card {
+  border-radius: 20px;
+}
+
+.forward-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 16px;
+  padding-bottom: 12px;
+}
+
+.forward-preview-box {
+  background-color: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 12px;
+  font-size: 0.85rem;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.forward-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.forward-search-icon {
+  position: absolute;
+  left: 12px;
+  color: var(--text-muted);
+  pointer-events: none;
+}
+
+.forward-search-input {
+  padding-left: 36px;
+}
+
+.forward-error {
+  font-size: 0.8rem;
+  color: var(--danger-text);
+  background-color: var(--danger-bg);
+  border: 1px solid var(--danger);
+  border-radius: 10px;
+  padding: 7px 10px;
+}
+
+.forward-chat-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 270px;
+  overflow-y: auto;
+}
+
+.forward-empty {
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 0.86rem;
+  padding: 28px 12px;
+}
+
+.forward-chat-row {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--ease-state), border-color var(--ease-state);
+}
+
+.forward-chat-row:hover {
+  background-color: var(--surface-hover);
+}
+
+.forward-chat-row.selected {
+  background-color: var(--surface-2);
+  border-color: var(--border-strong);
+}
+
+.forward-chat-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.forward-chat-name {
+  font-size: 0.88rem;
+  font-weight: 500;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.forward-chat-sub {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.forward-modal-footer {
+  justify-content: space-between;
+}
+
+.forward-count-label {
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+
+.forward-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.forward-send-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}

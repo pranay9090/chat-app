@@ -13,6 +13,8 @@ import {
   MessageCircle,
   Sun,
   Moon,
+  Star,
+  Archive,
 } from 'lucide-react';
 import Avatar from './Avatar';
 import ConfirmModal from './ConfirmModal';
@@ -42,6 +44,8 @@ function Sidebar({
   onToggleSound,
   onTogglePin,
   onToggleMute,
+  onToggleArchive,
+  onOpenStarred,
   onOpenMyProfile,
   socketStatus = 'connecting',
   theme = 'dark',
@@ -107,9 +111,15 @@ function Sidebar({
     };
   }, [rowMenu]);
 
-  // Count conversations with unread messages
+  // Count non-archived conversations with unread messages and archived conversations
   const unreadChatCount = useMemo(
-    () => conversations.filter((convo) => (convo.unreadCount || 0) > 0).length,
+    () =>
+      conversations.filter((convo) => !convo.isArchived && (convo.unreadCount || 0) > 0).length,
+    [conversations]
+  );
+
+  const archivedChatCount = useMemo(
+    () => conversations.filter((convo) => Boolean(convo.isArchived)).length,
     [conversations]
   );
 
@@ -120,13 +130,19 @@ function Sidebar({
 
     const filtered = conversations.filter((convo) => {
       const convoId = (convo._id || convo.id)?.toString();
+      const isArchived = Boolean(convo.isArchived);
 
-      if (activeFilter === 'Unread') {
+      if (activeFilter === 'Archived') {
+        if (!isArchived) return false;
+      } else if (activeFilter === 'Unread') {
+        if (isArchived) return false;
         const isUnread = (convo.unreadCount || 0) > 0;
         const isCurrent = Boolean(selectedId && convoId === selectedId);
         if (!isUnread && !isCurrent) return false;
       } else if (activeFilter === 'Groups') {
-        if (!convo.isGroup) return false;
+        if (isArchived || !convo.isGroup) return false;
+      } else if (!query && isArchived) {
+        return false;
       }
 
       if (query) {
@@ -178,6 +194,15 @@ function Sidebar({
         </div>
 
         <div className="sidebar-top-actions">
+          <button
+            type="button"
+            className="sidebar-icon-btn"
+            onClick={onOpenStarred}
+            title="Starred messages"
+            aria-label="Starred messages"
+          >
+            <Star size={18} strokeWidth={1.75} />
+          </button>
           <button
             type="button"
             className="sidebar-icon-btn"
@@ -258,6 +283,18 @@ function Sidebar({
         >
           Groups
         </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeFilter === 'Archived'}
+          className={`sidebar-filter-pill ${activeFilter === 'Archived' ? 'is-active' : ''}`}
+          onClick={() => setActiveFilter('Archived')}
+        >
+          <span>Archived</span>
+          {archivedChatCount > 0 && (
+            <span className="sidebar-filter-count">{archivedChatCount}</span>
+          )}
+        </button>
       </div>
 
       {/* Conversation List */}
@@ -278,13 +315,15 @@ function Sidebar({
           <div className="sidebar-empty-state">
             <MessageCircle size={26} strokeWidth={1.75} className="sidebar-empty-icon" />
             <p className="sidebar-empty-text">
-              {activeFilter === 'Unread'
-                ? 'No unread chats'
-                : activeFilter === 'Groups'
-                  ? 'You are not in any groups yet'
-                  : searchTerm.trim()
-                    ? 'No chats found'
-                    : 'No messages yet'}
+              {activeFilter === 'Archived'
+                ? 'No archived chats'
+                : activeFilter === 'Unread'
+                  ? 'No unread chats'
+                  : activeFilter === 'Groups'
+                    ? 'You are not in any groups yet'
+                    : searchTerm.trim()
+                      ? 'No chats found'
+                      : 'No messages yet'}
             </p>
             {activeFilter !== 'All' && (
               <button
@@ -353,6 +392,9 @@ function Sidebar({
                     <span className="sidebar-chat-name">{chatName}</span>
 
                     <div className="sidebar-chat-meta">
+                      {convo.isArchived && activeFilter !== 'Archived' && (
+                        <span className="sidebar-archived-tag">Archived</span>
+                      )}
                       {convo.isPinned && (
                         <Pin
                           size={12}
@@ -440,6 +482,17 @@ function Sidebar({
                     >
                       <BellOff size={14} strokeWidth={1.75} />
                       <span>{convo.isMuted ? 'Unmute chat' : 'Mute chat'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="sidebar-row-dropdown-item"
+                      onClick={() => {
+                        setRowMenu(null);
+                        onToggleArchive?.(convo);
+                      }}
+                    >
+                      <Archive size={14} strokeWidth={1.75} />
+                      <span>{convo.isArchived ? 'Unarchive chat' : 'Archive chat'}</span>
                     </button>
                   </div>
                 )}

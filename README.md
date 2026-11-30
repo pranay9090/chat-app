@@ -421,7 +421,7 @@ npm run lint
 
 - Changing your password does not invalidate existing JWT tokens already issued on other devices.
 - Unread counts are aggregated on demand rather than stored in a separate counter cache.
-- Messages are encrypted in transit (HTTPS/WSS), not end-to-end encrypted.
+- Messages in 1-to-1 text chats are end-to-end encrypted in the browser (ECDH P-256 + HKDF + AES-GCM); see [E2EE.md](E2EE.md) for architecture, encrypted vs. server-visible scope, and multi-device limitations. Group chats and uploaded media attachments are encrypted in transit (HTTPS/WSS) rather than end-to-end encrypted.
 - No voice or video calling support.
 - No message forwarding across conversations.
 - Blocking a user restricts 1-to-1 messaging only; both users remain able to interact inside shared groups.

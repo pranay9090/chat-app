@@ -16,6 +16,7 @@ import {
   makeAdmin,
   togglePin,
   toggleMute,
+  toggleArchive,
   changeGroupAvatar,
   changeGroupDescription,
 } from '../controllers/conversationController.js';
@@ -33,6 +34,7 @@ router.get('/', protect, getMyConversations);
 // Group admin and user pin/mute routes (placed before generic /:id routes)
 router.put('/:id/pin', protect, togglePin);
 router.put('/:id/mute', protect, toggleMute);
+router.put('/:id/archive', protect, toggleArchive);
 router.put('/:id/avatar', protect, changeGroupAvatar);
 router.put('/:id/description', protect, changeGroupDescription);
 router.put('/:id/rename', protect, renameGroup);

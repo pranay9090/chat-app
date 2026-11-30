@@ -9,6 +9,7 @@ import Conversation from '../models/Conversation.js';
 import { isValidAvatar } from '../utils/avatarCheck.js';
 import { getRelatedUserIds } from '../utils/presenceHelpers.js';
 import { escapeRegex } from '../utils/regexHelpers.js';
+import { validatePublicJwk } from '../utils/keyValidation.js';
 
 // --- Get All Users ---
 // Route: GET /api/users
@@ -215,5 +216,54 @@ export const getBlockedUsers = async (req, res) => {
   } catch (error) {
     console.error('Error fetching blocked users:', error.message);
     return res.status(500).json({ message: 'Server error while fetching blocked users' });
+  }
+};
+
+// Save or update the authenticated user's E2EE public key
+export const updateMyPublicKey = async (req, res) => {
+  try {
+    const validation = validatePublicJwk(req.body?.publicKey);
+    if (!validation.valid) {
+      return res.status(400).json({ message: validation.message });
+    }
+
+    req.user.publicKey = validation.sanitized;
+    req.user.keyUpdatedAt = new Date();
+    await req.user.save();
+
+    return res.status(200).json({
+      userId: req.user._id,
+      publicKey: req.user.publicKey,
+      keyUpdatedAt: req.user.keyUpdatedAt,
+    });
+  } catch (error) {
+    console.error('Error updating public key:', error.message);
+    return res.status(500).json({ message: 'Server error while updating public key' });
+  }
+};
+
+// Fetch another user's E2EE public key by userId
+export const getUserPublicKey = async (req, res) => {
+  try {
+    const targetId = req.params.userId;
+    if (!mongoose.Types.ObjectId.isValid(targetId)) {
+      return res.status(404).json({ message: 'User not found' });
+    }
+
+    const user = await User.findById(targetId)
+      .select('publicKey keyUpdatedAt')
+      .lean();
+    if (!user) {
+      return res.status(404).json({ message: 'User not found' });
+    }
+
+    return res.status(200).json({
+      userId: user._id,
+      publicKey: user.publicKey ?? null,
+      keyUpdatedAt: user.keyUpdatedAt ?? null,
+    });
+  } catch (error) {
+    console.error('Error fetching user public key:', error.message);
+    return res.status(500).json({ message: 'Server error while fetching public key' });
   }
 };

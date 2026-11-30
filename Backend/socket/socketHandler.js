@@ -5,6 +5,7 @@ import Conversation from '../models/Conversation.js';
 import User from '../models/User.js';
 import { getRelatedUserIds, emitScopedOnlineUsers } from '../utils/presenceHelpers.js';
 import { getCloudinary } from '../config/cloudinary.js';
+import { validateSendMessagePayload } from '../utils/messageValidation.js';
 
 // userId -> number of open tabs
 const onlineUsers = {};
@@ -39,6 +40,89 @@ const getMessageAndConversation = async (messageId, userId) => {
     return { error: 'You are not a member' };
   }
   return { message, conversation };
+};
+
+// return error text if a 1-to-1 chat is blocked in either direction, otherwise empty string
+const getBlockError = async (userId, conversation) => {
+  if (conversation.isGroup) return '';
+  const otherId = conversation.members.find((id) => id.toString() !== userId);
+  if (!otherId) return '';
+  const me = await User.findById(userId).select('blockedUsers');
+  const other = await User.findById(otherId).select('blockedUsers');
+  if (me && me.blockedUsers.some((id) => id.toString() === otherId.toString())) {
+    return 'You blocked this user. Unblock to send messages.';
+  }
+  if (other && other.blockedUsers.some((id) => id.toString() === userId)) {
+    return "You can't send messages to this user.";
+  }
+  return '';
+};
+
+// save a message, update lastMessage/archives, and deliver to other members
+export const createAndDeliverMessage = async (io, userId, conversation, data) => {
+  const isEncrypted = Boolean(data.isEncrypted);
+  const newMessage = await Message.create({
+    conversationId: conversation._id,
+    sender: userId,
+    text: isEncrypted ? '' : data.text || '',
+    ciphertext: isEncrypted ? data.ciphertext : null,
+    iv: isEncrypted ? data.iv : null,
+    isEncrypted,
+    attachment: data.attachment || null,
+    replyTo: data.replyTo || null,
+    clientId: data.clientId || null,
+    forwarded: Boolean(data.forwarded),
+    readBy: [userId],
+    deliveredTo: [userId],
+  });
+
+  // unarchive chat for other members unless they muted it
+  const mutedSet = new Set((conversation.mutedBy || []).map((id) => id.toString()));
+  const unarchiveIds = (conversation.archivedBy || []).filter(
+    (id) => id.toString() !== userId && !mutedSet.has(id.toString())
+  );
+  const updateOps = { $set: { lastMessage: newMessage._id } };
+  if (unarchiveIds.length > 0) {
+    updateOps.$pull = { archivedBy: { $in: unarchiveIds } };
+  }
+  await Conversation.updateOne({ _id: conversation._id }, updateOps);
+
+  const populatedMessage = await Message.findById(newMessage._id)
+    .populate('sender', 'name')
+    .populate({
+      path: 'replyTo',
+      select: 'text sender isDeleted attachment ciphertext iv isEncrypted',
+      populate: { path: 'sender', select: 'name' },
+    })
+    .lean();
+
+  if (populatedMessage) {
+    delete populatedMessage.starredBy;
+    populatedMessage.isStarred = false;
+  }
+
+  for (const memberId of conversation.members) {
+    const memberIdString = memberId.toString();
+    if (memberIdString === userId) continue;
+
+    io.to(memberIdString)
+      .timeout(5000)
+      .emit('newMessage', populatedMessage, async (err) => {
+        if (!err) {
+          await Message.updateOne(
+            { _id: newMessage._id },
+            { $addToSet: { deliveredTo: memberIdString } }
+          );
+          io.to(userId).emit('messageDelivered', {
+            messageId: newMessage._id,
+            conversationId: conversation._id,
+            userId: memberIdString,
+          });
+        }
+      });
+  }
+
+  return populatedMessage;
 };
 
 const initSocket = (io) => {
@@ -126,8 +210,16 @@ const initSocket = (io) => {
           return;
         }
 
-        const { conversationId, text, replyTo, attachment, clientId } = data || {};
-        const cleanText = typeof text === 'string' ? text.trim() : '';
+        const {
+          conversationId,
+          text,
+          replyTo,
+          attachment,
+          clientId,
+          ciphertext,
+          iv,
+          isEncrypted,
+        } = data || {};
         const cleanClientId =
           typeof clientId === 'string' && clientId.trim()
             ? clientId.trim().slice(0, 60)
@@ -138,11 +230,28 @@ const initSocket = (io) => {
         if (attachment !== undefined && attachment !== null) {
           const cloudPrefix = `https://res.cloudinary.com/${process.env.CLOUDINARY_CLOUD_NAME}/`;
           const rawName = typeof attachment.name === 'string' ? attachment.name.trim() : '';
+          const isAllowedKind =
+            attachment.kind === 'image' ||
+            attachment.kind === 'file' ||
+            attachment.kind === 'audio';
+          const isValidAudio =
+            attachment.kind !== 'audio' ||
+            (typeof attachment.duration === 'number' &&
+              Number.isFinite(attachment.duration) &&
+              attachment.duration >= 1 &&
+              attachment.duration <= 300 &&
+              Array.isArray(attachment.waveform) &&
+              attachment.waveform.length <= 60 &&
+              attachment.waveform.every(
+                (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 100
+              ));
+
           const isValid =
             typeof attachment === 'object' &&
             typeof attachment.url === 'string' &&
             attachment.url.startsWith(cloudPrefix) &&
-            (attachment.kind === 'image' || attachment.kind === 'file') &&
+            isAllowedKind &&
+            isValidAudio &&
             typeof attachment.publicId === 'string' &&
             attachment.publicId.trim().length > 0 &&
             rawName.length > 0 &&
@@ -167,25 +276,36 @@ const initSocket = (io) => {
                 ? attachment.resourceType
                 : attachment.kind === 'image'
                   ? 'image'
-                  : 'raw',
+                  : attachment.kind === 'audio'
+                    ? 'video'
+                    : 'raw',
             kind: attachment.kind,
             name: rawName,
             size: attachment.size,
             mimeType: typeof attachment.mimeType === 'string' ? attachment.mimeType : '',
             width: Number(attachment.width) || 0,
             height: Number(attachment.height) || 0,
+            duration: attachment.kind === 'audio' ? attachment.duration : 0,
+            waveform: attachment.kind === 'audio' ? [...attachment.waveform] : [],
           };
         }
 
-        if (!conversationId || (!cleanText && !cleanAttachment)) {
+        if (!conversationId) {
           if (typeof callback === 'function') {
             return callback({ success: false, message: 'Message cannot be empty' });
           }
           return;
         }
-        if (cleanText.length > 4000) {
+        const payloadCheck = validateSendMessagePayload({
+          text,
+          hasAttachment: Boolean(cleanAttachment),
+          ciphertext,
+          iv,
+          isEncrypted: isEncrypted === true,
+        });
+        if (!payloadCheck.valid) {
           if (typeof callback === 'function') {
-            return callback({ success: false, message: 'Message is too long (max 4000 characters)' });
+            return callback({ success: false, message: payloadCheck.message });
           }
           return;
         }
@@ -197,7 +317,7 @@ const initSocket = (io) => {
         }
 
         const conversation = await Conversation.findById(conversationId)
-          .select('members isGroup')
+          .select('members isGroup archivedBy mutedBy')
           .lean();
         if (!conversation) {
           if (typeof callback === 'function') {
@@ -213,25 +333,12 @@ const initSocket = (io) => {
           return;
         }
 
-        // Block check for 1-to-1 chats
-        if (!conversation.isGroup) {
-          const otherId = conversation.members.find((id) => id.toString() !== userId);
-          if (otherId) {
-            const me = await User.findById(userId).select('blockedUsers');
-            const other = await User.findById(otherId).select('blockedUsers');
-            if (me && me.blockedUsers.some((id) => id.toString() === otherId.toString())) {
-              if (typeof callback === 'function') {
-                return callback({ success: false, message: 'You blocked this user. Unblock to send messages.' });
-              }
-              return;
-            }
-            if (other && other.blockedUsers.some((id) => id.toString() === userId)) {
-              if (typeof callback === 'function') {
-                return callback({ success: false, message: "You can't send messages to this user." });
-              }
-              return;
-            }
+        const blockError = await getBlockError(userId, conversation);
+        if (blockError) {
+          if (typeof callback === 'function') {
+            return callback({ success: false, message: blockError });
           }
+          return;
         }
 
         // Return existing message on retry when clientId already succeeded
@@ -243,11 +350,13 @@ const initSocket = (io) => {
             .populate('sender', 'name')
             .populate({
               path: 'replyTo',
-              select: 'text sender isDeleted attachment',
+              select: 'text sender isDeleted attachment ciphertext iv isEncrypted',
               populate: { path: 'sender', select: 'name' },
             })
             .lean();
           if (existingMessage) {
+            delete existingMessage.starredBy;
+            existingMessage.isStarred = false;
             if (typeof callback === 'function') {
               callback({ success: true, message: existingMessage });
             }
@@ -264,53 +373,16 @@ const initSocket = (io) => {
           }
         }
 
-        // save the message (sender has read and delivered it to themselves)
-        const newMessage = await Message.create({
-          conversationId,
-          sender: userId,
-          text: cleanText,
+        const populatedMessage = await createAndDeliverMessage(io, userId, conversation, {
+          text: payloadCheck.text,
+          ciphertext: payloadCheck.ciphertext,
+          iv: payloadCheck.iv,
+          isEncrypted: payloadCheck.isEncrypted,
           attachment: cleanAttachment,
           replyTo: validReplyTo,
           clientId: cleanClientId,
-          readBy: [userId],
-          deliveredTo: [userId],
+          forwarded: false,
         });
-
-        await Conversation.updateOne(
-          { _id: conversationId },
-          { $set: { lastMessage: newMessage._id } }
-        );
-
-        const populatedMessage = await Message.findById(newMessage._id)
-          .populate('sender', 'name')
-          .populate({
-            path: 'replyTo',
-            select: 'text sender isDeleted attachment',
-            populate: { path: 'sender', select: 'name' },
-          })
-          .lean();
-
-        // send to other members; only add to deliveredTo when recipient confirms
-        for (const memberId of conversation.members) {
-          const memberIdString = memberId.toString();
-          if (memberIdString === userId) continue;
-
-          io.to(memberIdString)
-            .timeout(5000)
-            .emit('newMessage', populatedMessage, async (err) => {
-              if (!err) {
-                await Message.updateOne(
-                  { _id: newMessage._id },
-                  { $addToSet: { deliveredTo: memberIdString } }
-                );
-                io.to(userId).emit('messageDelivered', {
-                  messageId: newMessage._id,
-                  conversationId,
-                  userId: memberIdString,
-                });
-              }
-            });
-        }
 
         if (typeof callback === 'function') {
           callback({ success: true, message: populatedMessage });
@@ -320,6 +392,71 @@ const initSocket = (io) => {
         if (typeof callback === 'function') {
           callback({ success: false, message: 'Server error' });
         }
+      }
+    });
+
+    // forward an existing message to 1-5 chats
+    socket.on('forwardMessage', async (data, callback) => {
+      try {
+        if (isRateLimited(socket, 'forwardMessage', 5, 10)) {
+          return callback?.({ success: false, message: 'You are forwarding too fast' });
+        }
+        const { messageId, conversationIds } = data || {};
+        if (!Array.isArray(conversationIds) || conversationIds.length < 1 || conversationIds.length > 5) {
+          return callback?.({ success: false, message: 'Choose 1 to 5 chats' });
+        }
+        const uniqueIds = [...new Set(conversationIds.map((id) => String(id)))];
+        if (
+          uniqueIds.length !== conversationIds.length ||
+          uniqueIds.some((id) => !mongoose.Types.ObjectId.isValid(id))
+        ) {
+          return callback?.({ success: false, message: 'Choose 1 to 5 chats' });
+        }
+
+        if (!messageId || !mongoose.Types.ObjectId.isValid(messageId)) {
+          return callback?.({ success: false, message: "You can't forward this message" });
+        }
+        const original = await Message.findById(messageId).lean();
+        if (!original || original.isDeleted || original.isSystem) {
+          return callback?.({ success: false, message: "You can't forward this message" });
+        }
+        const sourceConvo = await Conversation.findById(original.conversationId)
+          .select('members')
+          .lean();
+        if (!sourceConvo || !sourceConvo.members.some((id) => id.toString() === userId)) {
+          return callback?.({ success: false, message: "You can't forward this message" });
+        }
+
+        const results = [];
+        for (const targetId of uniqueIds) {
+          try {
+            const targetConvo = await Conversation.findById(targetId)
+              .select('members isGroup archivedBy mutedBy')
+              .lean();
+            if (!targetConvo || !targetConvo.members.some((id) => id.toString() === userId)) {
+              results.push({ conversationId: targetId, success: false, message: 'Not a member of this chat' });
+              continue;
+            }
+            const blockError = await getBlockError(userId, targetConvo);
+            if (blockError) {
+              results.push({ conversationId: targetId, success: false, message: blockError });
+              continue;
+            }
+            const forwardedMessage = await createAndDeliverMessage(io, userId, targetConvo, {
+              text: original.text || '',
+              attachment: original.attachment || null,
+              forwarded: true,
+            });
+            results.push({ conversationId: targetId, success: true, message: forwardedMessage });
+          } catch (err) {
+            results.push({ conversationId: targetId, success: false, message: err.message || 'Forward failed' });
+          }
+        }
+
+        callback?.({ success: true, results });
+      } catch (error) {
+        console.log('forwardMessage error:', error.message);
+        callback?.({ success: false, message: 'Server error' });
       }
     });
 
@@ -484,7 +621,11 @@ const initSocket = (io) => {
         const attachment = message.attachment;
         message.isDeleted = true;
         message.text = '';
+        message.ciphertext = null;
+        message.iv = null;
+        message.isEncrypted = false;
         message.reactions = [];
+        message.starredBy = [];
         message.attachment = null;
         await message.save();
 
@@ -497,9 +638,15 @@ const initSocket = (io) => {
 
         if (attachment?.publicId) {
           try {
-            await getCloudinary().uploader.destroy(attachment.publicId, {
-              resource_type: attachment.resourceType || (attachment.kind === 'image' ? 'image' : 'raw'),
+            // only delete from Cloudinary when no forwarded copy still references this asset
+            const remainingCount = await Message.countDocuments({
+              'attachment.publicId': attachment.publicId,
             });
+            if (remainingCount === 0) {
+              await getCloudinary().uploader.destroy(attachment.publicId, {
+                resource_type: attachment.resourceType || (attachment.kind === 'image' ? 'image' : 'raw'),
+              });
+            }
           } catch (error) {
             console.log('cloudinary delete error:', error.message);
           }
@@ -563,6 +710,46 @@ const initSocket = (io) => {
         callback?.({ success: true });
       } catch (error) {
         console.log('reactToMessage error:', error.message);
+        callback?.({ success: false, message: 'Server error' });
+      }
+    });
+
+    // toggle private star on a message for the current user
+    socket.on('starMessage', async (data, callback) => {
+      try {
+        if (isRateLimited(socket, 'starMessage', 20, 10)) {
+          return callback?.({ success: false, message: 'Too many requests' });
+        }
+        const { messageId } = data || {};
+        if (!messageId || !mongoose.Types.ObjectId.isValid(messageId)) {
+          return callback?.({ success: false, message: 'Message not found' });
+        }
+        const { message, error } = await getMessageAndConversation(messageId, userId);
+        if (error) {
+          return callback?.({ success: false, message: error });
+        }
+        if (message.isDeleted || message.isSystem) {
+          return callback?.({ success: false, message: 'Cannot star this message' });
+        }
+
+        const alreadyStarred = (message.starredBy || []).some((id) => id.toString() === userId);
+        if (alreadyStarred) {
+          await Message.updateOne({ _id: message._id }, { $pull: { starredBy: userId } });
+        } else {
+          await Message.updateOne({ _id: message._id }, { $addToSet: { starredBy: userId } });
+        }
+        const isStarred = !alreadyStarred;
+
+        // emit only to this user's tabs
+        io.to(userId).emit('messageStarred', {
+          messageId: message._id,
+          conversationId: message.conversationId,
+          isStarred,
+        });
+
+        callback?.({ success: true, isStarred });
+      } catch (error) {
+        console.log('starMessage error:', error.message);
         callback?.({ success: false, message: 'Server error' });
       }
     });

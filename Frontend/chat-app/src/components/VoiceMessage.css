@@ -1,0 +1,119 @@
+.voice-message {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 260px;
+  max-width: 100%;
+}
+
+.voice-message-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.voice-play-btn {
+  width: 36px;
+  height: 36px;
+  border: none;
+  border-radius: var(--radius-full);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: opacity var(--ease-state), transform var(--ease-state);
+}
+
+.voice-play-btn:active:not(:disabled) {
+  transform: scale(0.95);
+}
+
+.voice-play-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.voice-message.is-mine .voice-play-btn {
+  background-color: var(--surface-2);
+  color: var(--text);
+}
+
+.voice-message.is-other .voice-play-btn {
+  background-color: var(--accent);
+  color: var(--on-accent);
+}
+
+.voice-waveform {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 26px;
+  cursor: pointer;
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.voice-wave-bar {
+  width: 3px;
+  border-radius: 2px;
+  background-color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.voice-message.is-mine .voice-wave-bar.is-played {
+  background-color: var(--text);
+}
+
+.voice-message.is-other .voice-wave-bar.is-played {
+  background-color: var(--accent-soft);
+}
+
+.voice-message.is-mine .voice-wave-bar:not(.is-played) {
+  opacity: 0.65;
+}
+
+.voice-time-text {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.voice-message.is-mine .voice-time-text {
+  color: rgba(255, 255, 255, 0.85);
+}
+
+.voice-message .voice-time-text.is-error {
+  color: var(--text-muted);
+}
+
+.voice-speed-row {
+  display: flex;
+  padding-left: 44px;
+}
+
+.voice-speed-pill {
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-full);
+  padding: 1px 7px;
+  font-size: 11px;
+  font-weight: 500;
+  font-family: inherit;
+  color: var(--text-muted);
+  cursor: pointer;
+  line-height: 1.4;
+  transition: background-color var(--ease-state), color var(--ease-state);
+}
+
+.voice-message.is-mine .voice-speed-pill {
+  border-color: rgba(255, 255, 255, 0.35);
+  color: rgba(255, 255, 255, 0.9);
+}
+
+.voice-speed-pill:hover {
+  background-color: rgba(255, 255, 255, 0.08);
+}

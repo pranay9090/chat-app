@@ -54,11 +54,32 @@ export const getFileLabel = (name = '') => {
   return { label, color };
 };
 
+// Format duration in seconds as m:ss (e.g. "0:07", "1:25")
+export const formatDuration = (seconds = 0) => {
+  const total = Math.max(0, Math.floor(seconds || 0));
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
+};
+
+// Build Cloudinary mp3 playback url from stored attachment url
+export const getPlaybackUrl = (attachment) => {
+  if (!attachment?.url) return '';
+  return attachment.url.replace(/\.[a-z0-9]+$/i, '.mp3');
+};
+
 // Build sidebar/reply/notification preview text for messages with attachments
 export const getAttachmentPreview = (message) => {
   if (!message) return '';
-  if (!message.attachment) return message.text || '';
+  if (!message.attachment) {
+    if (message.text) return message.text;
+    if (message.isEncrypted) return '🔒 Encrypted message';
+    return '';
+  }
 
+  if (message.attachment.kind === 'audio') {
+    return '🎤 Voice message';
+  }
   if (message.attachment.kind === 'image') {
     const caption = message.text?.trim();
     return caption ? `📷 ${caption}` : '📷 Photo';

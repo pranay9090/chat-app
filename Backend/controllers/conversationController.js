@@ -285,7 +285,7 @@ export const getMyConversations = async (req, res) => {
       });
     }
 
-    // 4. Attach unread, pin, and mute flags without exposing pinnedBy/mutedBy lists
+    // 4. Attach unread, pin, mute, and archive flags without exposing member ID lists
     const conversationsWithUnread = activeConvos.map((conversation) => {
       const convoId = conversation._id.toString();
       const isPinned = (conversation.pinnedBy || []).some(
@@ -294,12 +294,16 @@ export const getMyConversations = async (req, res) => {
       const isMuted = (conversation.mutedBy || []).some(
         (id) => id.toString() === currentUserId.toString()
       );
-      const { pinnedBy: _p, mutedBy: _m, ...rest } = conversation;
+      const isArchived = (conversation.archivedBy || []).some(
+        (id) => id.toString() === currentUserId.toString()
+      );
+      const { pinnedBy: _p, mutedBy: _m, archivedBy: _a, ...rest } = conversation;
       return {
         ...rest,
         unreadCount: unreadCountsByConvo.get(convoId) || 0,
         isPinned,
         isMuted,
+        isArchived,
       };
     });
 
@@ -347,15 +351,19 @@ export const deleteConversation = async (req, res) => {
       conversation.deletedBy.push({ user: myId, deletedAt: new Date() });
     }
 
-    // Remove user from pinnedBy and mutedBy as well
+    // Remove user from pinnedBy, mutedBy, and archivedBy as well
     conversation.pinnedBy = (conversation.pinnedBy || []).filter(
       (id) => id.toString() !== myId.toString()
     );
     conversation.mutedBy = (conversation.mutedBy || []).filter(
       (id) => id.toString() !== myId.toString()
     );
+    conversation.archivedBy = (conversation.archivedBy || []).filter(
+      (id) => id.toString() !== myId.toString()
+    );
     conversation.markModified('pinnedBy');
     conversation.markModified('mutedBy');
+    conversation.markModified('archivedBy');
 
     await conversation.save();
     return res.status(200).json({ success: true });
@@ -388,7 +396,7 @@ export const leaveGroup = async (req, res) => {
       return res.status(400).json({ message: 'Only group conversations can be left' });
     }
 
-    // Remove current user from members, admins, pinnedBy, and mutedBy
+    // Remove current user from members, admins, pinnedBy, mutedBy, and archivedBy
     conversation.members = conversation.members.filter(
       (id) => id.toString() !== myId.toString()
     );
@@ -401,10 +409,14 @@ export const leaveGroup = async (req, res) => {
     conversation.mutedBy = (conversation.mutedBy || []).filter(
       (id) => id.toString() !== myId.toString()
     );
+    conversation.archivedBy = (conversation.archivedBy || []).filter(
+      (id) => id.toString() !== myId.toString()
+    );
     conversation.markModified('members');
     conversation.markModified('admins');
     conversation.markModified('pinnedBy');
     conversation.markModified('mutedBy');
+    conversation.markModified('archivedBy');
 
     // Clean up empty group or promote first member and notify remaining members
     if (conversation.members.length === 0) {
@@ -807,5 +819,49 @@ export const changeGroupDescription = async (req, res) => {
   } catch (error) {
     console.error('Error changing group description:', error.message);
     return res.status(500).json({ message: 'Server error while updating group description' });
+  }
+};
+
+// Archive or unarchive a conversation for current user without updating timestamps
+export const toggleArchive = async (req, res) => {
+  try {
+    const myId = req.user._id;
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(404).json({ message: 'Conversation not found' });
+    }
+    const conversation = await Conversation.findById(req.params.id);
+    if (!conversation) {
+      return res.status(404).json({ message: 'Conversation not found' });
+    }
+
+    const isMember = conversation.members.some(
+      (id) => id.toString() === myId.toString()
+    );
+    if (!isMember) {
+      return res.status(403).json({ message: 'Access denied: You are not a member' });
+    }
+
+    const currentlyArchived = (conversation.archivedBy || []).some(
+      (id) => id.toString() === myId.toString()
+    );
+
+    if (currentlyArchived) {
+      await Conversation.updateOne(
+        { _id: conversation._id },
+        { $pull: { archivedBy: myId } },
+        { timestamps: false }
+      );
+      return res.status(200).json({ success: true, isArchived: false });
+    }
+
+    await Conversation.updateOne(
+      { _id: conversation._id },
+      { $addToSet: { archivedBy: myId }, $pull: { pinnedBy: myId } },
+      { timestamps: false }
+    );
+    return res.status(200).json({ success: true, isArchived: true });
+  } catch (error) {
+    console.error('Error toggling archive:', error.message);
+    return res.status(500).json({ message: 'Server error while toggling archive' });
   }
 };

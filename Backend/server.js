@@ -57,6 +57,7 @@ app.use(
       directives: {
         ...helmet.contentSecurityPolicy.getDefaultDirectives(),
         'img-src': ["'self'", 'data:', 'blob:', 'https://res.cloudinary.com'],
+        'media-src': ["'self'", 'data:', 'blob:', 'https://res.cloudinary.com'],
       },
     },
   })

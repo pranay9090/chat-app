@@ -63,6 +63,18 @@ const userSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+
+    // E2EE public key (ECDH P-256 JWK, nullable for legacy accounts)
+    publicKey: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null,
+    },
+
+    // Timestamp when E2EE public key was last updated
+    keyUpdatedAt: {
+      type: Date,
+      default: null,
+    },
   },
   {
     // Automatically creates and manages createdAt and updatedAt fields

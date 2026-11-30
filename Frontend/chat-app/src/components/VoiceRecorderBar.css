@@ -1,0 +1,173 @@
+@keyframes voicePulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.25;
+  }
+}
+
+@keyframes voiceSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.voice-recorder-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 46px;
+  padding: 6px 8px;
+  background-color: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 22px;
+}
+
+.voice-recorder-bar.is-status {
+  justify-content: center;
+  padding: 6px 16px;
+}
+
+.voice-recorder-bar.is-failed {
+  justify-content: space-between;
+  padding: 6px 14px;
+}
+
+.voice-cancel-btn {
+  width: 34px;
+  height: 34px;
+  border: none;
+  border-radius: var(--radius-full);
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color var(--ease-state), color var(--ease-state);
+}
+
+.voice-cancel-btn:hover {
+  background-color: var(--surface-hover);
+  color: var(--danger);
+}
+
+.voice-timer-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.voice-rec-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-full);
+  background-color: var(--danger);
+  animation: voicePulse 1.1s infinite ease-in-out;
+}
+
+.voice-rec-timer {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  min-width: 34px;
+}
+
+.voice-live-bars {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  overflow: hidden;
+}
+
+.voice-live-bar {
+  width: 3px;
+  border-radius: 2px;
+  background-color: var(--accent-soft);
+  flex-shrink: 0;
+  transition: height 80ms linear;
+}
+
+.voice-send-btn {
+  width: 34px;
+  height: 34px;
+  border: none;
+  border-radius: var(--radius-full);
+  background-color: var(--accent);
+  color: var(--on-accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color var(--ease-state), transform var(--ease-state);
+}
+
+.voice-send-btn:hover {
+  background-color: var(--accent-hover);
+}
+
+.voice-send-btn:active {
+  transform: scale(0.95);
+}
+
+.voice-upload-spinner {
+  color: var(--accent-soft);
+  animation: voiceSpin 0.9s linear infinite;
+  flex-shrink: 0;
+}
+
+.voice-upload-text {
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.voice-failed-text {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--danger);
+}
+
+.voice-failed-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.voice-failed-btn {
+  background: transparent;
+  border: none;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background-color var(--ease-state);
+}
+
+.voice-failed-btn.retry {
+  color: var(--accent-soft);
+}
+
+.voice-failed-btn.retry:hover {
+  background-color: var(--surface-hover);
+}
+
+.voice-failed-btn.delete {
+  color: var(--text-muted);
+}
+
+.voice-failed-btn.delete:hover {
+  background-color: var(--surface-hover);
+  color: var(--danger);
+}

@@ -24,12 +24,20 @@ import {
   FileText,
   Download,
   AlertCircle,
+  Forward,
+  Star,
+  Mic,
+  Lock,
 } from 'lucide-react';
 import api from '../api/api';
+import { hasLocalEncryptionKey, getRecipientPublicKey } from '../crypto/e2ee';
 import Avatar from './Avatar';
 import ConfirmModal from './ConfirmModal';
 import AttachmentPreviewModal from './AttachmentPreviewModal';
 import ImageLightbox from './ImageLightbox';
+import VoiceRecorderBar from './VoiceRecorderBar';
+import VoiceMessage from './VoiceMessage';
+import { useVoiceRecorder } from '../hooks/useVoiceRecorder';
 import { EMOJI_CATEGORIES } from '../utils/emojiList';
 import { getDraft, setDraft } from '../utils/draftStore';
 import { renderMessageText } from '../utils/linkify';
@@ -38,6 +46,7 @@ import {
   formatFileSize,
   getFileLabel,
   getAttachmentPreview,
+  uploadAttachment,
 } from '../utils/fileHelpers';
 import {
   getOtherMember,
@@ -50,6 +59,7 @@ import {
   formatSearchTime,
   getDateSeparatorLabel,
   isDifferentDay,
+  searchDecryptedMessages,
 } from '../utils/chatHelpers';
 import './ChatWindow.css';
 
@@ -143,6 +153,8 @@ function ChatWindow({
   blockedIds = [],
   onUnblock,
   typingUser,
+  onForwardMessage,
+  onToggleStar,
 }) {
   const [inputText, setInputText] = useState(() =>
     selectedConversation?._id ? getDraft(selectedConversation._id) : ''
@@ -178,6 +190,82 @@ function ChatWindow({
   const [isNearBottom, setIsNearBottom] = useState(true);
   const [unreadSinceId, setUnreadSinceId] = useState(null);
   const [now, setNow] = useState(() => Date.now());
+  const [pendingVoice, setPendingVoice] = useState(null);
+  const [voiceStatus, setVoiceStatus] = useState(null);
+  const [voiceProgress, setVoiceProgress] = useState(0);
+  const [e2eeStatus, setE2eeStatus] = useState({ convoId: null, active: false });
+  const replyingToRef = useRef(replyingTo);
+
+  useEffect(() => {
+    replyingToRef.current = replyingTo;
+  }, [replyingTo]);
+
+  // Upload recorded audio file and dispatch message over socket
+  const uploadAndSendVoice = async (voiceData) => {
+    if (!voiceData) return;
+    setPendingVoice(voiceData);
+    setVoiceStatus('uploading');
+    setVoiceProgress(0);
+    try {
+      const uploaded = await uploadAttachment(voiceData.file, (pct) => {
+        setVoiceProgress(pct);
+      });
+      const attachment = {
+        ...uploaded,
+        kind: 'audio',
+        duration: voiceData.duration,
+        waveform: voiceData.waveform,
+      };
+      onSendMessage('', voiceData.replyTo || null, attachment);
+      setPendingVoice(null);
+      setVoiceStatus(null);
+      setVoiceProgress(0);
+      setReplyingTo(null);
+    } catch {
+      setVoiceStatus('failed');
+    }
+  };
+
+  // Convert recorded blob into a File and start upload
+  const handleVoiceRecorded = (recorded, replyTarget = replyingToRef.current) => {
+    if (!recorded) {
+      alert('Voice message is too short');
+      return;
+    }
+    const baseType = (recorded.mimeType || 'audio/webm').split(';')[0];
+    const ext = baseType.includes('mp4')
+      ? 'm4a'
+      : baseType.includes('ogg')
+        ? 'ogg'
+        : 'webm';
+    const file = new File([recorded.blob], `voice-${Date.now()}.${ext}`, {
+      type: baseType,
+    });
+    uploadAndSendVoice({
+      file,
+      duration: recorded.duration,
+      waveform: recorded.waveform,
+      replyTo: replyTarget || null,
+    });
+  };
+
+  const {
+    isRecording,
+    seconds: recordSeconds,
+    levels: recordLevels,
+    start: startRecording,
+    stop: stopRecording,
+    cancel: cancelRecording,
+  } = useVoiceRecorder((autoResult) => {
+    handleVoiceRecorded(autoResult, replyingToRef.current);
+  });
+
+  // Cancel active recording if conversation changes
+  useEffect(() => {
+    return () => {
+      cancelRecording();
+    };
+  }, [selectedConversation?._id, cancelRecording]);
 
   // All non-deleted image messages in this chat for lightbox navigation
   const chatImages = useMemo(
@@ -406,37 +494,62 @@ function ChatWindow({
     return () => document.removeEventListener('keydown', handleKeyDown);
   }, [searchOpen]);
 
-  // Debounced server search inside the current chat
+  // Debounced search inside the current chat (searches decrypted 1-to-1 messages + server history)
   useEffect(() => {
     if (!searchOpen || !selectedConversation?._id) return;
     const trimmed = searchQuery.trim();
     if (trimmed.length < 2) return;
 
     let active = true;
+    const isGroup = Boolean(selectedConversation.isGroup);
+    const convoId = selectedConversation._id;
+
     const timer = setTimeout(async () => {
       setSearching(true);
+      const localMatches = isGroup ? [] : searchDecryptedMessages(messages, trimmed);
+      const localIds = new Set(
+        localMatches.map((m) => (m._id || m.id)?.toString()).filter(Boolean)
+      );
+
+      let serverMatches = [];
       try {
         const res = await api.get(
-          `/messages/${selectedConversation._id}/search?q=${encodeURIComponent(trimmed)}`
+          `/messages/${convoId}/search?q=${encodeURIComponent(trimmed)}`
         );
         if (!active) return;
-        const list = Array.isArray(res.data) ? res.data : [];
-        setSearchResults(list);
-        setActiveSearchIndex(0);
-        setSearchResultsOpen(true);
+        const raw = Array.isArray(res.data) ? res.data : [];
+        serverMatches = isGroup
+          ? raw
+          : raw.filter(
+              (m) =>
+                !m.isEncrypted &&
+                typeof m.text === 'string' &&
+                m.text.length > 0 &&
+                !localIds.has((m._id || m.id)?.toString())
+            );
       } catch (error) {
-        console.error('Failed to search messages:', error);
-        if (active) setSearchResults([]);
-      } finally {
-        if (active) setSearching(false);
+        if (isGroup) {
+          console.error('Failed to search messages:', error);
+        }
       }
+
+      if (!active) return;
+      const combined = isGroup
+        ? serverMatches
+        : [...localMatches, ...serverMatches].sort(
+            (a, b) => new Date(b.createdAt) - new Date(a.createdAt)
+          );
+      setSearchResults(combined);
+      setActiveSearchIndex(0);
+      setSearchResultsOpen(true);
+      setSearching(false);
     }, 300);
 
     return () => {
       active = false;
       clearTimeout(timer);
     };
-  }, [searchQuery, searchOpen, selectedConversation?._id]);
+  }, [searchQuery, searchOpen, selectedConversation?._id, selectedConversation?.isGroup, messages]);
 
   // Close emoji picker on outside click or Escape
   useEffect(() => {
@@ -702,6 +815,58 @@ function ChatWindow({
     }
   };
 
+  // Start recording and clear any active typing state
+  const handleStartRecording = async () => {
+    setEmojiPickerOpen(false);
+    setAttachMenuOpen(false);
+    if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
+    if (isTypingRef.current && selectedConversation?._id) {
+      isTypingRef.current = false;
+      socket?.emit('stopTyping', { conversationId: selectedConversation._id });
+    }
+    await startRecording();
+  };
+
+  // Stop recording and send voice message
+  const handleSendRecording = async () => {
+    const result = await stopRecording();
+    handleVoiceRecorded(result, replyingTo);
+  };
+
+  // Check whether 1-to-1 E2EE is active between the current user and peer
+  useEffect(() => {
+    const convoId = selectedConversation?._id;
+    const isGroup = Boolean(selectedConversation?.isGroup);
+    const myId = currentUser?._id;
+    const peer =
+      !isGroup && myId
+        ? (selectedConversation?.members || []).find(
+            (m) => (m?._id || m)?.toString() !== myId.toString()
+          )
+        : null;
+    const peerId = (peer?._id || peer)?.toString();
+
+    if (!convoId || isGroup || !myId || !peerId) {
+      return;
+    }
+
+    let active = true;
+    Promise.all([
+      hasLocalEncryptionKey(myId),
+      getRecipientPublicKey(peerId).catch(() => null),
+    ]).then(([hasLocal, peerRecord]) => {
+      if (!active) return;
+      setE2eeStatus({
+        convoId,
+        active: Boolean(hasLocal && peerRecord?.publicKey),
+      });
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [selectedConversation?._id, selectedConversation?.isGroup, selectedConversation?.members, currentUser?._id]);
+
   // empty selection state
   if (!selectedConversation) {
     return (
@@ -733,6 +898,12 @@ function ChatWindow({
     !selectedConversation.isGroup &&
     otherUser?._id &&
     blockedIds.includes(otherUser._id.toString())
+  );
+
+  const e2eeActive = Boolean(
+    !selectedConversation.isGroup &&
+    e2eeStatus.convoId === selectedConversation._id &&
+    e2eeStatus.active
   );
 
   const handleHeaderProfileClick = () => {
@@ -842,6 +1013,15 @@ function ChatWindow({
               ) : (
                 <span className="offline-text">
                   {formatLastSeen(lastSeenMap[otherUser?._id] || otherUser?.lastSeen)}
+                </span>
+              )}
+              {!selectedConversation.isGroup && e2eeActive && (
+                <span
+                  className="header-e2ee-badge"
+                  title="1-to-1 text messages are end-to-end encrypted"
+                  aria-label="End-to-end encrypted"
+                >
+                  <Lock size={11} strokeWidth={2} />
                 </span>
               )}
             </div>
@@ -1122,7 +1302,9 @@ function ChatWindow({
                       (m) => (m?._id || m)?.toString() === senderIdStr
                     )
                   : null;
-                const hasCopyableText = Boolean(message.text && message.text.trim());
+                const hasCopyableText = Boolean(
+                  message.text && message.text.trim() && !message.decryptionFailed
+                );
                 const highlightChunk =
                   searchOpen && searchQuery.trim().length >= 2
                     ? (chunk) => renderHighlightedChunk(chunk, searchQuery)
@@ -1131,6 +1313,7 @@ function ChatWindow({
                   isMe &&
                   !message.isDeleted &&
                   !message.attachment &&
+                  !message.isEncrypted &&
                   now - new Date(message.createdAt).getTime() < 15 * 60 * 1000;
 
                 // check delivery and read status across members
@@ -1250,6 +1433,13 @@ function ChatWindow({
                             setContextMenu({ message, x, y, canEdit, isMe });
                           }}
                         >
+                          {!message.isDeleted && message.forwarded && (
+                            <div className="message-forwarded-label">
+                              <Forward size={12} strokeWidth={1.75} />
+                              <span>Forwarded</span>
+                            </div>
+                          )}
+
                           {!message.isDeleted && replyObj && (
                             <div
                               className="quoted-message-block"
@@ -1353,7 +1543,9 @@ function ChatWindow({
                                 )}
                               </>
                             );
-                          })() : (
+                          })() : message.attachment?.kind === 'audio' ? (
+                            <VoiceMessage attachment={message.attachment} isMine={isMe} />
+                          ) : (
                             <p className="message-text">
                               {renderMessageText(message.text, highlightChunk)}
                             </p>
@@ -1393,6 +1585,38 @@ function ChatWindow({
                               }}
                             >
                               <Reply size={15} strokeWidth={1.75} />
+                            </button>
+
+                            <button
+                              type="button"
+                              className="toolbar-icon-btn"
+                              title="Forward"
+                              aria-label="Forward"
+                              onClick={() => {
+                                onForwardMessage?.(message);
+                                setOpenReactionId(null);
+                                setActiveToolbarId(null);
+                              }}
+                            >
+                              <Forward size={15} strokeWidth={1.75} />
+                            </button>
+
+                            <button
+                              type="button"
+                              className={`toolbar-icon-btn ${message.isStarred ? 'is-starred' : ''}`}
+                              title={message.isStarred ? 'Unstar' : 'Star'}
+                              aria-label={message.isStarred ? 'Unstar' : 'Star'}
+                              onClick={() => {
+                                onToggleStar?.(message._id);
+                                setOpenReactionId(null);
+                                setActiveToolbarId(null);
+                              }}
+                            >
+                              <Star
+                                size={15}
+                                strokeWidth={1.75}
+                                fill={message.isStarred ? 'currentColor' : 'none'}
+                              />
                             </button>
 
                             {hasCopyableText && (
@@ -1522,9 +1746,15 @@ function ChatWindow({
                         </div>
                       )}
 
-                      {(isGroupOther ? isLastInRun : isLastInGroup) && (
+                      {((isGroupOther ? isLastInRun : isLastInGroup) ||
+                        (!message.isDeleted && !isTempPending && message.isStarred)) && (
                         <span className="message-timestamp">
                           {formatMessageTime(message.createdAt)}
+                          {!message.isDeleted && !isTempPending && message.isStarred && (
+                            <span className="message-star-tag" title="Starred" aria-label="Starred">
+                              <Star size={11} strokeWidth={1.75} fill="currentColor" />
+                            </span>
+                          )}
                           {!message.isDeleted && message.edited && (
                             <span className="message-edited-tag">edited</span>
                           )}
@@ -1699,202 +1929,231 @@ function ChatWindow({
           )}
 
           <form className="message-input-form" onSubmit={handleSubmit}>
-            <div className="message-input-wrapper">
-              {emojiPickerOpen && (() => {
-                const emojiQuery = emojiSearch.trim().toLowerCase();
-                const filteredCategoryEmojis = emojiQuery
-                  ? EMOJI_CATEGORIES.flatMap((cat) =>
-                      cat.items
-                        .filter((item) => item.keywords.includes(emojiQuery))
-                        .map((item) => item.emoji)
-                    )
-                  : activeEmojiCategory === 'recent'
-                    ? recentEmojis
-                    : EMOJI_CATEGORIES.find((c) => c.id === activeEmojiCategory)?.items.map(
-                        (item) => item.emoji
-                      ) || [];
+            {isRecording || voiceStatus === 'uploading' || voiceStatus === 'failed' ? (
+              <VoiceRecorderBar
+                status={isRecording ? 'recording' : voiceStatus}
+                seconds={recordSeconds}
+                levels={recordLevels}
+                uploadProgress={voiceProgress}
+                onCancel={cancelRecording}
+                onSend={handleSendRecording}
+                onRetry={() => uploadAndSendVoice(pendingVoice)}
+                onDiscard={() => {
+                  setPendingVoice(null);
+                  setVoiceStatus(null);
+                  setVoiceProgress(0);
+                }}
+              />
+            ) : (
+              <div className="message-input-wrapper">
+                {emojiPickerOpen && (() => {
+                  const emojiQuery = emojiSearch.trim().toLowerCase();
+                  const filteredCategoryEmojis = emojiQuery
+                    ? EMOJI_CATEGORIES.flatMap((cat) =>
+                        cat.items
+                          .filter((item) => item.keywords.includes(emojiQuery))
+                          .map((item) => item.emoji)
+                      )
+                    : activeEmojiCategory === 'recent'
+                      ? recentEmojis
+                      : EMOJI_CATEGORIES.find((c) => c.id === activeEmojiCategory)?.items.map(
+                          (item) => item.emoji
+                        ) || [];
 
-                const categoryTabs = [
-                  ...(recentEmojis.length > 0
-                    ? [{ id: 'recent', label: 'Recent', Icon: Clock }]
-                    : []),
-                  { id: 'smileys', label: 'Smileys', Icon: Smile },
-                  { id: 'gestures', label: 'Gestures', Icon: Hand },
-                  { id: 'hearts', label: 'Hearts', Icon: Heart },
-                  { id: 'fun', label: 'Fun', Icon: Coffee },
-                ];
+                  const categoryTabs = [
+                    ...(recentEmojis.length > 0
+                      ? [{ id: 'recent', label: 'Recent', Icon: Clock }]
+                      : []),
+                    { id: 'smileys', label: 'Smileys', Icon: Smile },
+                    { id: 'gestures', label: 'Gestures', Icon: Hand },
+                    { id: 'hearts', label: 'Hearts', Icon: Heart },
+                    { id: 'fun', label: 'Fun', Icon: Coffee },
+                  ];
 
-                return (
+                  return (
+                    <div
+                      className="emoji-picker-popup"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <div className="emoji-picker-search-wrap">
+                        <Search size={13} strokeWidth={1.75} className="emoji-search-icon" />
+                        <input
+                          type="text"
+                          className="emoji-picker-search"
+                          placeholder="Search emoji..."
+                          value={emojiSearch}
+                          onChange={(e) => setEmojiSearch(e.target.value)}
+                        />
+                      </div>
+
+                      {!emojiQuery && (
+                        <div className="emoji-category-tabs" role="tablist" aria-label="Emoji categories">
+                          {categoryTabs.map(({ id, label, Icon }) => (
+                            <button
+                              key={id}
+                              type="button"
+                              role="tab"
+                              aria-selected={activeEmojiCategory === id}
+                              className={`emoji-category-tab ${activeEmojiCategory === id ? 'is-active' : ''}`}
+                              onClick={() => setActiveEmojiCategory(id)}
+                              title={label}
+                              aria-label={label}
+                            >
+                              <Icon size={14} strokeWidth={1.75} />
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="emoji-picker-grid">
+                        {filteredCategoryEmojis.length === 0 ? (
+                          <div className="emoji-picker-empty">No emojis found</div>
+                        ) : (
+                          filteredCategoryEmojis.map((emoji) => (
+                            <button
+                              key={emoji}
+                              type="button"
+                              className="emoji-picker-item"
+                              onClick={() => {
+                                recordRecentEmoji(emoji);
+                                setInputText((prev) => {
+                                  const next = prev + emoji;
+                                  if (!editingMessage && selectedConversation?._id) {
+                                    setDraft(selectedConversation._id, next);
+                                  }
+                                  return next;
+                                });
+                                requestAnimationFrame(() => {
+                                  resizeComposer();
+                                  inputRef.current?.focus();
+                                });
+                              }}
+                            >
+                              {emoji}
+                            </button>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                <button
+                  type="button"
+                  className={`emoji-picker-btn ${emojiPickerOpen ? 'is-active' : ''}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setAttachMenuOpen(false);
+                    setEmojiPickerOpen((prev) => !prev);
+                  }}
+                  title="Emoji"
+                  aria-label="Emoji picker"
+                >
+                  <Smile size={19} strokeWidth={1.75} />
+                </button>
+
+                <button
+                  type="button"
+                  className={`attach-picker-btn ${attachMenuOpen ? 'is-active' : ''}`}
+                  disabled={Boolean(editingMessage)}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setEmojiPickerOpen(false);
+                    setAttachMenuOpen((prev) => !prev);
+                  }}
+                  title="Attach photo or document"
+                  aria-label="Attach file"
+                >
+                  <Paperclip size={18} strokeWidth={1.75} />
+                </button>
+
+                {attachMenuOpen && (
                   <div
-                    className="emoji-picker-popup"
+                    className="attach-menu-popup"
                     onClick={(e) => e.stopPropagation()}
                   >
-                    <div className="emoji-picker-search-wrap">
-                      <Search size={13} strokeWidth={1.75} className="emoji-search-icon" />
-                      <input
-                        type="text"
-                        className="emoji-picker-search"
-                        placeholder="Search emoji..."
-                        value={emojiSearch}
-                        onChange={(e) => setEmojiSearch(e.target.value)}
-                      />
-                    </div>
-
-                    {!emojiQuery && (
-                      <div className="emoji-category-tabs" role="tablist" aria-label="Emoji categories">
-                        {categoryTabs.map(({ id, label, Icon }) => (
-                          <button
-                            key={id}
-                            type="button"
-                            role="tab"
-                            aria-selected={activeEmojiCategory === id}
-                            className={`emoji-category-tab ${activeEmojiCategory === id ? 'is-active' : ''}`}
-                            onClick={() => setActiveEmojiCategory(id)}
-                            title={label}
-                            aria-label={label}
-                          >
-                            <Icon size={14} strokeWidth={1.75} />
-                          </button>
-                        ))}
-                      </div>
-                    )}
-
-                    <div className="emoji-picker-grid">
-                      {filteredCategoryEmojis.length === 0 ? (
-                        <div className="emoji-picker-empty">No emojis found</div>
-                      ) : (
-                        filteredCategoryEmojis.map((emoji) => (
-                          <button
-                            key={emoji}
-                            type="button"
-                            className="emoji-picker-item"
-                            onClick={() => {
-                              recordRecentEmoji(emoji);
-                              setInputText((prev) => {
-                                const next = prev + emoji;
-                                if (!editingMessage && selectedConversation?._id) {
-                                  setDraft(selectedConversation._id, next);
-                                }
-                                return next;
-                              });
-                              requestAnimationFrame(() => {
-                                resizeComposer();
-                                inputRef.current?.focus();
-                              });
-                            }}
-                          >
-                            {emoji}
-                          </button>
-                        ))
-                      )}
-                    </div>
+                    <button
+                      type="button"
+                      className="attach-menu-item"
+                      onClick={() => {
+                        setAttachMenuOpen(false);
+                        photoInputRef.current?.click();
+                      }}
+                    >
+                      <ImageIcon size={15} strokeWidth={1.75} />
+                      <span>Photo</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="attach-menu-item"
+                      onClick={() => {
+                        setAttachMenuOpen(false);
+                        docInputRef.current?.click();
+                      }}
+                    >
+                      <FileText size={15} strokeWidth={1.75} />
+                      <span>Document</span>
+                    </button>
                   </div>
-                );
-              })()}
+                )}
 
-              <button
-                type="button"
-                className={`emoji-picker-btn ${emojiPickerOpen ? 'is-active' : ''}`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setAttachMenuOpen(false);
-                  setEmojiPickerOpen((prev) => !prev);
-                }}
-                title="Emoji"
-                aria-label="Emoji picker"
-              >
-                <Smile size={19} strokeWidth={1.75} />
-              </button>
+                <input
+                  ref={photoInputRef}
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp,image/gif"
+                  hidden
+                  onChange={(e) => {
+                    const chosen = e.target.files?.[0];
+                    e.target.value = '';
+                    handleChosenFile(chosen);
+                  }}
+                />
+                <input
+                  ref={docInputRef}
+                  type="file"
+                  accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv,.zip"
+                  hidden
+                  onChange={(e) => {
+                    const chosen = e.target.files?.[0];
+                    e.target.value = '';
+                    handleChosenFile(chosen);
+                  }}
+                />
 
-              <button
-                type="button"
-                className={`attach-picker-btn ${attachMenuOpen ? 'is-active' : ''}`}
-                disabled={Boolean(editingMessage)}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setEmojiPickerOpen(false);
-                  setAttachMenuOpen((prev) => !prev);
-                }}
-                title="Attach photo or document"
-                aria-label="Attach file"
-              >
-                <Paperclip size={18} strokeWidth={1.75} />
-              </button>
+                <textarea
+                  ref={inputRef}
+                  rows={1}
+                  maxLength={4000}
+                  className="message-text-input"
+                  placeholder="Type a message..."
+                  value={inputText}
+                  onChange={handleInputChange}
+                  onKeyDown={handleComposerKeyDown}
+                  onPaste={handleComposerPaste}
+                />
 
-              {attachMenuOpen && (
-                <div
-                  className="attach-menu-popup"
-                  onClick={(e) => e.stopPropagation()}
-                >
+                {!inputText.trim() && !editingMessage && typeof MediaRecorder !== 'undefined' ? (
                   <button
                     type="button"
-                    className="attach-menu-item"
-                    onClick={() => {
-                      setAttachMenuOpen(false);
-                      photoInputRef.current?.click();
-                    }}
+                    className="message-send-btn"
+                    onClick={handleStartRecording}
+                    title="Record voice message"
+                    aria-label="Record voice message"
                   >
-                    <ImageIcon size={15} strokeWidth={1.75} />
-                    <span>Photo</span>
+                    <Mic size={17} strokeWidth={1.75} />
                   </button>
+                ) : (
                   <button
-                    type="button"
-                    className="attach-menu-item"
-                    onClick={() => {
-                      setAttachMenuOpen(false);
-                      docInputRef.current?.click();
-                    }}
+                    type="submit"
+                    className="message-send-btn"
+                    disabled={!inputText.trim()}
+                    aria-label="Send message"
                   >
-                    <FileText size={15} strokeWidth={1.75} />
-                    <span>Document</span>
+                    <Send size={17} strokeWidth={1.75} />
                   </button>
-                </div>
-              )}
-
-              <input
-                ref={photoInputRef}
-                type="file"
-                accept="image/jpeg,image/png,image/webp,image/gif"
-                hidden
-                onChange={(e) => {
-                  const chosen = e.target.files?.[0];
-                  e.target.value = '';
-                  handleChosenFile(chosen);
-                }}
-              />
-              <input
-                ref={docInputRef}
-                type="file"
-                accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv,.zip"
-                hidden
-                onChange={(e) => {
-                  const chosen = e.target.files?.[0];
-                  e.target.value = '';
-                  handleChosenFile(chosen);
-                }}
-              />
-
-              <textarea
-                ref={inputRef}
-                rows={1}
-                maxLength={4000}
-                className="message-text-input"
-                placeholder="Type a message..."
-                value={inputText}
-                onChange={handleInputChange}
-                onKeyDown={handleComposerKeyDown}
-                onPaste={handleComposerPaste}
-              />
-
-              <button
-                type="submit"
-                className="message-send-btn"
-                disabled={!inputText.trim()}
-                aria-label="Send message"
-              >
-                <Send size={17} strokeWidth={1.75} />
-              </button>
-            </div>
+                )}
+              </div>
+            )}
           </form>
         </div>
       </footer>
@@ -1968,6 +2227,34 @@ function ChatWindow({
           >
             <Reply size={14} strokeWidth={1.75} />
             <span>Reply</span>
+          </button>
+
+          <button
+            type="button"
+            className="context-menu-item"
+            onClick={() => {
+              onForwardMessage?.(contextMenu.message);
+              setContextMenu(null);
+            }}
+          >
+            <Forward size={14} strokeWidth={1.75} />
+            <span>Forward</span>
+          </button>
+
+          <button
+            type="button"
+            className="context-menu-item"
+            onClick={() => {
+              onToggleStar?.(contextMenu.message._id);
+              setContextMenu(null);
+            }}
+          >
+            <Star
+              size={14}
+              strokeWidth={1.75}
+              fill={contextMenu.message.isStarred ? 'currentColor' : 'none'}
+            />
+            <span>{contextMenu.message.isStarred ? 'Unstar' : 'Star'}</span>
           </button>
 
           {selectedConversation.isGroup && contextMenu.isMe && (
@@ -2069,7 +2356,9 @@ function ChatWindow({
 
               <div className="modal-body msg-info-body">
                 <div className="msg-info-preview">
-                  <p className="msg-info-preview-text">{messageInfoTarget.text}</p>
+                  <p className="msg-info-preview-text">
+                    {getAttachmentPreview(messageInfoTarget)}
+                  </p>
                   <span className="msg-info-preview-time">
                     {formatMessageTime(messageInfoTarget.createdAt)}
                   </span>

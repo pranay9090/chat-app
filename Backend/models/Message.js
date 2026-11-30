@@ -7,12 +7,14 @@ const attachmentSchema = new mongoose.Schema(
     url: String,
     publicId: String,
     resourceType: String,
-    kind: { type: String, enum: ['image', 'file'] },
+    kind: { type: String, enum: ['image', 'file', 'audio'] },
     name: String,
     size: Number,
     mimeType: String,
     width: { type: Number, default: 0 },
     height: { type: Number, default: 0 },
+    duration: { type: Number, default: 0 },
+    waveform: [Number],
   },
   { _id: false }
 );
@@ -33,12 +35,30 @@ const messageSchema = new mongoose.Schema(
       required: true,
     },
 
-    // Message text
+    // Message text (empty when message is end-to-end encrypted)
     text: {
       type: String,
       default: '',
       trim: true,
       maxlength: [4000, 'Message cannot exceed 4000 characters'],
+    },
+
+    // End-to-end encrypted payload (Base64 AES-GCM ciphertext and 12-byte IV)
+    ciphertext: {
+      type: String,
+      default: null,
+      maxlength: [24000, 'Encrypted message is too large'],
+    },
+
+    iv: {
+      type: String,
+      default: null,
+      maxlength: [128, 'Invalid initialization vector'],
+    },
+
+    isEncrypted: {
+      type: Boolean,
+      default: false,
     },
 
     // Optional image or file attachment
@@ -71,6 +91,20 @@ const messageSchema = new mongoose.Schema(
       {
         user: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
         emoji: String,
+      },
+    ],
+
+    // Whether the message was forwarded from another chat
+    forwarded: {
+      type: Boolean,
+      default: false,
+    },
+
+    // Users who starred this message privately
+    starredBy: [
+      {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'User',
       },
     ],
 
@@ -115,6 +149,7 @@ messageSchema.index({ conversationId: 1, deliveredTo: 1, sender: 1 });
 messageSchema.index({ conversationId: 1, isDeleted: 1, isSystem: 1, createdAt: -1 });
 messageSchema.index({ conversationId: 1, 'attachment.kind': 1, isDeleted: 1, createdAt: -1 });
 messageSchema.index({ sender: 1, clientId: 1 });
+messageSchema.index({ starredBy: 1 });
 messageSchema.index({ text: 'text' });
 
 const Message = mongoose.model('Message', messageSchema);

@@ -4,6 +4,17 @@ import Message from '../models/Message.js';
 import Conversation from '../models/Conversation.js';
 import { escapeRegex } from '../utils/regexHelpers.js';
 
+// Add isStarred for the current user and strip starredBy before sending to client
+const formatMessagesForUser = (messages, userId) => {
+  const uid = userId.toString();
+  return messages.map((msg) => {
+    const obj = typeof msg.toObject === 'function' ? msg.toObject() : { ...msg };
+    obj.isStarred = Boolean((obj.starredBy || []).some((id) => id.toString() === uid));
+    delete obj.starredBy;
+    return obj;
+  });
+};
+
 // get message history for a conversation
 export const getMessages = async (req, res) => {
   try {
@@ -54,7 +65,7 @@ export const getMessages = async (req, res) => {
       .populate('sender', 'name')
       .populate({
         path: 'replyTo',
-        select: 'text sender isDeleted attachment',
+        select: 'text sender isDeleted attachment ciphertext iv isEncrypted',
         populate: { path: 'sender', select: 'name' },
       })
       .sort({ createdAt: -1 })
@@ -63,7 +74,7 @@ export const getMessages = async (req, res) => {
 
     messages.reverse();
 
-    return res.status(200).json(messages);
+    return res.status(200).json(formatMessagesForUser(messages, currentUserId));
   } catch (error) {
     console.error('Error fetching messages:', error.message);
     return res.status(500).json({ message: 'Server error while fetching messages' });
@@ -119,7 +130,7 @@ export const searchMessages = async (req, res) => {
       .populate('sender', 'name')
       .lean();
 
-    return res.status(200).json(results);
+    return res.status(200).json(formatMessagesForUser(results, currentUserId));
   } catch (error) {
     console.error('Error searching messages:', error.message);
     return res.status(500).json({ message: 'Server error while searching messages' });
@@ -184,9 +195,63 @@ export const getMedia = async (req, res) => {
       .populate('sender', 'name')
       .lean();
 
-    return res.status(200).json(media);
+    return res.status(200).json(formatMessagesForUser(media, currentUserId));
   } catch (error) {
     console.error('Error fetching media:', error.message);
     return res.status(500).json({ message: 'Server error while fetching media' });
+  }
+};
+
+// Fetch up to 100 messages starred by the logged-in user
+export const getStarredMessages = async (req, res) => {
+  try {
+    const currentUserId = req.user._id;
+    const myConversations = await Conversation.find({ members: currentUserId })
+      .select('_id deletedBy')
+      .lean();
+
+    if (myConversations.length === 0) {
+      return res.status(200).json([]);
+    }
+
+    const deletedAtByConvo = new Map();
+    const myConvoIds = myConversations.map((c) => {
+      const myDelete = c.deletedBy?.find(
+        (d) => d.user.toString() === currentUserId.toString()
+      );
+      if (myDelete) {
+        deletedAtByConvo.set(c._id.toString(), new Date(myDelete.deletedAt));
+      }
+      return c._id;
+    });
+
+    const starred = await Message.find({
+      starredBy: currentUserId,
+      conversationId: { $in: myConvoIds },
+      isDeleted: false,
+      isSystem: false,
+    })
+      .sort({ createdAt: -1 })
+      .limit(100)
+      .populate('sender', 'name')
+      .populate({
+        path: 'conversationId',
+        select: 'isGroup name members avatar',
+        populate: { path: 'members', select: 'name avatar' },
+      })
+      .lean();
+
+    // Skip messages older than or equal to my deletedAt timestamp for that chat
+    const visible = starred.filter((msg) => {
+      const convoId = (msg.conversationId?._id || msg.conversationId)?.toString();
+      const deletedAt = deletedAtByConvo.get(convoId);
+      if (!deletedAt) return true;
+      return new Date(msg.createdAt) > deletedAt;
+    });
+
+    return res.status(200).json(formatMessagesForUser(visible, currentUserId));
+  } catch (error) {
+    console.error('Error fetching starred messages:', error.message);
+    return res.status(500).json({ message: 'Server error while fetching starred messages' });
   }
 };

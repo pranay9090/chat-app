@@ -7,6 +7,7 @@ import {
   getChatName,
   isAdmin,
   isDifferentDay,
+  searchDecryptedMessages,
 } from '../src/utils/chatHelpers.js';
 import { hasValidToken } from '../src/utils/authHelpers.js';
 import { EMOJI_CATEGORIES } from '../src/utils/emojiList.js';
@@ -121,4 +122,20 @@ test('fileHelpers validate type/size, format size, label extensions, and build p
     getAttachmentPreview({ attachment: { kind: 'file', name: 'notes.pdf' }, text: 'Here' }),
     '📄 notes.pdf'
   );
+  assert.equal(getAttachmentPreview({ isEncrypted: true, text: '' }), '🔒 Encrypted message');
+});
+
+test('searchDecryptedMessages searches case-insensitively newest-first and skips empty/failed entries', () => {
+  const list = [
+    { _id: '1', text: 'First secret note', isEncrypted: true },
+    { _id: '2', text: '', isEncrypted: true },
+    { _id: '3', text: 'Unable to decrypt secret', decryptionFailed: true },
+    { _id: '4', text: 'Second SECRET message', isEncrypted: true },
+  ];
+  const results = searchDecryptedMessages(list, 'secret');
+  assert.deepEqual(
+    results.map((m) => m._id),
+    ['4', '1']
+  );
+  assert.deepEqual(searchDecryptedMessages(list, 's'), []);
 });

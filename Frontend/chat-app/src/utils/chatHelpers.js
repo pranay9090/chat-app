@@ -278,3 +278,24 @@ export const formatSearchTime = (dateString) => {
   });
   return `${dateStr}, ${timeStr}`;
 };
+
+// Client-side search across in-memory messages (supporting decrypted E2EE text)
+export const searchDecryptedMessages = (messages, query) => {
+  const trimmed = typeof query === 'string' ? query.trim().toLowerCase() : '';
+  if (trimmed.length < 2 || !Array.isArray(messages)) return [];
+
+  const matches = [];
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
+    if (!msg || msg.isDeleted || msg.isSystem || msg.decryptionFailed) continue;
+    if (msg.status === 'sending' || msg.status === 'failed') continue;
+    const idStr = (msg._id || msg.id)?.toString() || '';
+    if (idStr.startsWith('temp-')) continue;
+    if (typeof msg.text !== 'string' || !msg.text) continue;
+
+    if (msg.text.toLowerCase().includes(trimmed)) {
+      matches.push(msg);
+    }
+  }
+  return matches;
+};

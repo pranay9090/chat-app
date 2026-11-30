@@ -1,11 +1,16 @@
 import multer from 'multer';
 
-// allowed image and document mimetypes
+// allowed image, audio, and document mimetypes
 export const ALLOWED_UPLOAD_TYPES = [
   'image/jpeg',
   'image/png',
   'image/webp',
   'image/gif',
+  'audio/webm',
+  'audio/ogg',
+  'audio/mp4',
+  'audio/mpeg',
+  'audio/wav',
   'application/pdf',
   'application/msword',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
@@ -23,7 +28,9 @@ const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 10 * 1024 * 1024 },
   fileFilter: (req, file, cb) => {
-    if (ALLOWED_UPLOAD_TYPES.includes(file.mimetype)) {
+    // ignore codec params such as ";codecs=opus"
+    const baseType = (file.mimetype || '').split(';')[0];
+    if (ALLOWED_UPLOAD_TYPES.includes(baseType)) {
       cb(null, true);
     } else {
       cb(new Error('File type not allowed'));

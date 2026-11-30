@@ -78,6 +78,14 @@ const conversationSchema = new mongoose.Schema(
         ref: 'User',
       },
     ],
+
+    // Users who archived this conversation
+    archivedBy: [
+      {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'User',
+      },
+    ],
   },
   {
     // Automatically manages createdAt and updatedAt

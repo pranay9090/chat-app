@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { Eye, EyeOff } from 'lucide-react';
 import api from '../api/api';
 import useServerStatus from '../hooks/useServerStatus';
+import { ensureUserKeys } from '../crypto/e2ee';
 import './Register.css';
 
 /**
@@ -111,6 +112,13 @@ function Register() {
       // Save token and user information to localStorage
       localStorage.setItem('token', response.data.token);
       localStorage.setItem('user', JSON.stringify(response.data.user));
+
+      // Initialize E2EE key pair in IndexedDB and upload public key
+      try {
+        await ensureUserKeys(response.data.user?._id);
+      } catch (keyError) {
+        console.error('Failed to initialize E2EE keys:', keyError?.message || keyError);
+      }
 
       // Redirect to home page
       navigate('/home');

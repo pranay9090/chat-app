@@ -10,13 +10,30 @@ import GroupInfoModal from '../components/GroupInfoModal';
 import AddMembersModal from '../components/AddMembersModal';
 import MyProfileModal from '../components/MyProfileModal';
 import UserProfileModal from '../components/UserProfileModal';
+import ForwardModal from '../components/ForwardModal';
+import StarredMessagesModal from '../components/StarredMessagesModal';
 import Toast from '../components/Toast';
 import ConnectionBanner from '../components/ConnectionBanner';
 import { clearDrafts } from '../utils/draftStore';
 import { getStoredTheme, applyTheme } from '../utils/themeHelpers';
 import { getAttachmentPreview } from '../utils/fileHelpers';
+import {
+  ensureUserKeys,
+  encryptMessageForPeer,
+  decryptMessageRecord,
+  decryptConversationList,
+  getDirectChatPeerId,
+  clearE2eeMemoryCaches,
+} from '../crypto/e2ee';
 import notificationSound from '../assets/text_message.mp3';
 import './Home.css';
+
+// Decrypt a list of messages (and their replyTo targets) for a conversation
+const decryptMessagesList = async (list, conversation, myUserId) => {
+  if (!Array.isArray(list) || list.length === 0) return [];
+  if (conversation?.isGroup) return list;
+  return Promise.all(list.map((msg) => decryptMessageRecord(msg, conversation, myUserId)));
+};
 
 // Home page component
 function Home() {
@@ -36,6 +53,16 @@ function Home() {
   useEffect(() => {
     currentUserRef.current = currentUser;
   }, [currentUser]);
+
+  // Ensure E2EE keys are initialized on session hydration
+  useEffect(() => {
+    const userId = currentUser?._id;
+    if (!userId) return;
+
+    ensureUserKeys(userId).catch((keyError) => {
+      console.error('Failed to initialize E2EE keys:', keyError?.message || keyError);
+    });
+  }, [currentUser?._id]);
 
   // state: conversations list and active conversation
   const [conversations, setConversations] = useState([]);
@@ -76,6 +103,10 @@ function Home() {
   const [addMembersOpen, setAddMembersOpen] = useState(false);
   const [myProfileOpen, setMyProfileOpen] = useState(false);
   const [profileUserId, setProfileUserId] = useState(null);
+  const [forwardingMessage, setForwardingMessage] = useState(null);
+  const [starredOpen, setStarredOpen] = useState(false);
+  const pendingScrollRef = useRef(null);
+  const scrollToMessageRef = useRef(null);
   const [blockedIds, setBlockedIds] = useState([]);
   const [socket, setSocket] = useState(null);
   const [socketStatus, setSocketStatus] = useState('connecting');
@@ -179,10 +210,10 @@ function Home() {
     };
   }, []);
 
-  // update document title with unread count from unmuted chats only
+  // update document title with unread count from active unmuted chats only
   useEffect(() => {
     const totalUnread = conversations.reduce(
-      (sum, convo) => sum + (convo.isMuted ? 0 : convo.unreadCount || 0),
+      (sum, convo) => sum + (convo.isMuted || convo.isArchived ? 0 : convo.unreadCount || 0),
       0
     );
     document.title = totalUnread > 0 ? `(${totalUnread}) Chat App` : 'Chat App';
@@ -201,7 +232,11 @@ function Home() {
           seen.add(id);
           return true;
         });
-        setConversations(uniqueList);
+        const decryptedList = await decryptConversationList(
+          uniqueList,
+          currentUserRef.current?._id
+        );
+        setConversations(decryptedList);
       } catch (error) {
         console.error('Failed to load conversations:', error);
       } finally {
@@ -241,7 +276,11 @@ function Home() {
           seen.add(id);
           return true;
         });
-        setConversations(uniqueList);
+        const decryptedList = await decryptConversationList(
+          uniqueList,
+          currentUserRef.current?._id
+        );
+        setConversations(decryptedList);
 
         const blockedRes = await api.get('/users/blocked');
         const blockedList = Array.isArray(blockedRes.data) ? blockedRes.data : [];
@@ -249,12 +288,19 @@ function Home() {
 
         const activeId = selectedConversationRef.current?._id?.toString();
         if (activeId) {
-          const matched = uniqueList.find((c) => (c._id || c.id)?.toString() === activeId);
+          const matched = decryptedList.find((c) => (c._id || c.id)?.toString() === activeId);
           if (matched) setSelectedConversation(matched);
 
           const msgRes = await api.get(`/messages/${activeId}`);
           if (selectedConversationRef.current?._id?.toString() !== activeId) return;
-          const fetched = Array.isArray(msgRes.data) ? msgRes.data : [];
+          const rawFetched = Array.isArray(msgRes.data) ? msgRes.data : [];
+          const convoForDecrypt = matched || selectedConversationRef.current;
+          const fetched = await decryptMessagesList(
+            rawFetched,
+            convoForDecrypt,
+            currentUserRef.current?._id
+          );
+          if (selectedConversationRef.current?._id?.toString() !== activeId) return;
 
           setMessages((prev) => {
             const fetchedClientIds = new Set(fetched.map((m) => m.clientId).filter(Boolean));
@@ -373,17 +419,16 @@ function Home() {
     });
 
     // incoming live messages (1-to-1 and groups)
-    activeSocket.on('newMessage', (incomingMessage, ack) => {
+    activeSocket.on('newMessage', async (incomingMessage, ack) => {
       // acknowledge delivery to server
       if (typeof ack === 'function') {
         ack({ received: true });
       }
 
-      const activeConvo = selectedConversationRef.current;
-      const isCurrentChat = activeConvo && incomingMessage.conversationId === activeConvo._id;
-
       // System messages: append if open, update lastMessage & move to top, no unread/sound/markAsRead
       if (incomingMessage.isSystem) {
+        const activeConvo = selectedConversationRef.current;
+        const isCurrentChat = activeConvo && incomingMessage.conversationId === activeConvo._id;
         if (isCurrentChat) {
           setMessages((prevMessages) => {
             const alreadyExists = prevMessages.some(
@@ -419,35 +464,61 @@ function Home() {
         return;
       }
 
+      const knownConvo =
+        conversationsRef.current.find((c) => c._id === incomingMessage.conversationId) ||
+        (selectedConversationRef.current?._id === incomingMessage.conversationId
+          ? selectedConversationRef.current
+          : null);
+
+      const decryptedIncoming = await decryptMessageRecord(
+        incomingMessage,
+        knownConvo,
+        currentUserRef.current?._id
+      );
+
+      const activeConvo = selectedConversationRef.current;
+      const isCurrentChat = activeConvo && decryptedIncoming.conversationId === activeConvo._id;
+
+      const incomingWithStar = {
+        ...decryptedIncoming,
+        isStarred: Boolean(decryptedIncoming.isStarred),
+      };
+
       // if message belongs to currently open chat
       if (isCurrentChat) {
         setMessages((prevMessages) => {
           const alreadyExists = prevMessages.some(
-            (msg) => (msg._id || msg.id) === (incomingMessage._id || incomingMessage.id)
+            (msg) => (msg._id || msg.id) === (incomingWithStar._id || incomingWithStar.id)
           );
           if (alreadyExists) return prevMessages;
-          return [...prevMessages, incomingMessage];
+          return [...prevMessages, incomingWithStar];
         });
 
         // mark as read via socket
-        activeSocket.emit('markAsRead', { conversationId: incomingMessage.conversationId });
+        activeSocket.emit('markAsRead', { conversationId: incomingWithStar.conversationId });
       }
 
-      // update sidebar conversation list and unread count
+      const myIdStr = currentUserRef.current?._id?.toString();
+      const msgSenderStr = (incomingWithStar.sender?._id || incomingWithStar.sender)?.toString();
+      const isFromOther = Boolean(msgSenderStr && msgSenderStr !== myIdStr);
+
+      // update sidebar conversation list, unread count, and unarchive on unmuted incoming messages
       setConversations((prevConversations) => {
-        const targetId = incomingMessage.conversationId;
+        const targetId = incomingWithStar.conversationId;
         const targetConvo = prevConversations.find((c) => c._id === targetId);
 
         if (targetConvo) {
           const updatedUnreadCount = isCurrentChat
             ? 0
             : (targetConvo.unreadCount || 0) + 1;
+          const shouldUnarchive = isFromOther && !targetConvo.isMuted;
 
           const updatedConvo = {
             ...targetConvo,
-            lastMessage: incomingMessage,
+            lastMessage: incomingWithStar,
             unreadCount: updatedUnreadCount,
-            updatedAt: incomingMessage.createdAt || new Date().toISOString(),
+            isArchived: shouldUnarchive ? false : Boolean(targetConvo.isArchived),
+            updatedAt: incomingWithStar.createdAt || new Date().toISOString(),
           };
 
           const remaining = prevConversations.filter((c) => c._id !== targetId);
@@ -457,7 +528,10 @@ function Home() {
             .get('/conversations')
             .then((res) => {
               const list = Array.isArray(res.data) ? res.data : [];
-              setConversations(list);
+              return decryptConversationList(list, currentUserRef.current?._id);
+            })
+            .then((decrypted) => {
+              setConversations(decrypted);
             })
             .catch((err) => console.error('Failed to reload conversations:', err));
 
@@ -467,10 +541,10 @@ function Home() {
 
       // sender check: do not play sound or show notification for messages I sent myself or muted chats
       const myId = currentUserRef.current?._id;
-      const senderId = (incomingMessage.sender?._id || incomingMessage.sender)?.toString();
+      const senderId = (incomingWithStar.sender?._id || incomingWithStar.sender)?.toString();
       const isMyMessage = Boolean(myId && senderId === myId.toString());
       const targetConvo = conversationsRef.current.find(
-        (c) => c._id === incomingMessage.conversationId
+        (c) => c._id === incomingWithStar.conversationId
       );
       const isMutedChat = Boolean(targetConvo?.isMuted);
 
@@ -483,10 +557,10 @@ function Home() {
 
         // browser notification when tab is hidden
         if (document.hidden && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-          const senderName = incomingMessage.sender?.name || 'Someone';
+          const senderName = incomingWithStar.sender?.name || 'Someone';
           const isGroup = targetConvo?.isGroup;
           const title = isGroup ? targetConvo.name || 'Group' : senderName;
-          const messagePreview = getAttachmentPreview(incomingMessage) || 'Sent a message';
+          const messagePreview = getAttachmentPreview(incomingWithStar) || 'Sent a message';
           const body = isGroup ? `${senderName}: ${messagePreview}` : messagePreview;
           const notification = new Notification(title, { body });
           notification.onclick = () => {
@@ -576,6 +650,7 @@ function Home() {
                 unreadCount: c.unreadCount || 0,
                 isPinned: c.isPinned ?? false,
                 isMuted: c.isMuted ?? false,
+                isArchived: c.isArchived ?? false,
               }
             : c
         )
@@ -588,6 +663,7 @@ function Home() {
               unreadCount: prev.unreadCount || 0,
               isPinned: prev.isPinned ?? false,
               isMuted: prev.isMuted ?? false,
+              isArchived: prev.isArchived ?? false,
             }
           : prev
       );
@@ -693,7 +769,7 @@ function Home() {
       setMessages((prev) =>
         prev.map((m) => {
           if ((m._id || m.id)?.toString() === targetId) {
-            return { ...m, isDeleted: true, text: '', reactions: [], attachment: null };
+            return { ...m, isDeleted: true, text: '', reactions: [], isStarred: false, attachment: null };
           }
           if (m.replyTo && (m.replyTo._id || m.replyTo)?.toString() === targetId) {
             return { ...m, replyTo: { ...m.replyTo, isDeleted: true, text: '', attachment: null } };
@@ -733,6 +809,18 @@ function Home() {
       );
     });
 
+    // update private star state on a message
+    activeSocket.on('messageStarred', ({ messageId, isStarred }) => {
+      const targetId = messageId?.toString();
+      setMessages((prev) =>
+        prev.map((m) =>
+          (m._id || m.id)?.toString() === targetId
+            ? { ...m, isStarred: Boolean(isStarred) }
+            : m
+        )
+      );
+    });
+
     // remove socket listeners on unmount
     return () => {
       if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
@@ -758,6 +846,7 @@ function Home() {
       activeSocket.off('messageEdited');
       activeSocket.off('messageDeleted');
       activeSocket.off('messageReacted');
+      activeSocket.off('messageStarred');
     };
     }, [showToast, navigate]);
 
@@ -775,7 +864,13 @@ function Home() {
       try {
         const response = await api.get(`/messages/${conversationId}`);
         if (!active || selectedConversationRef.current?._id !== conversationId) return;
-        const list = Array.isArray(response.data) ? response.data : [];
+        const rawList = Array.isArray(response.data) ? response.data : [];
+        const list = await decryptMessagesList(
+          rawList,
+          selectedConversationRef.current,
+          currentUserRef.current?._id
+        );
+        if (!active || selectedConversationRef.current?._id !== conversationId) return;
         messagesRef.current = list;
         hasMoreRef.current = list.length === 30;
         loadingOlderRef.current = false;
@@ -783,6 +878,14 @@ function Home() {
         setLoadedConversationId(conversationId);
         setHasMore(list.length === 30);
         setLoadingOlder(false);
+
+        const pending = pendingScrollRef.current;
+        if (pending && pending.conversationId?.toString() === conversationId?.toString()) {
+          pendingScrollRef.current = null;
+          requestAnimationFrame(() => {
+            setTimeout(() => scrollToMessageRef.current?.(pending.messageId), 40);
+          });
+        }
       } catch (error) {
         console.error('Failed to load messages:', error);
         if (active && selectedConversationRef.current?._id === conversationId) {
@@ -824,7 +927,13 @@ function Home() {
       );
       if (selectedConversationRef.current?._id !== activeId) return false;
 
-      const older = Array.isArray(response.data) ? response.data : [];
+      const rawOlder = Array.isArray(response.data) ? response.data : [];
+      const older = await decryptMessagesList(
+        rawOlder,
+        selectedConversationRef.current,
+        currentUserRef.current?._id
+      );
+      if (selectedConversationRef.current?._id !== activeId) return false;
       const seen = new Set(messagesRef.current.map((m) => (m._id || m.id)?.toString()));
       const fresh = older.filter((m) => !seen.has((m._id || m.id)?.toString()));
       const nextMessages = [...fresh, ...messagesRef.current];
@@ -886,6 +995,10 @@ function Home() {
     }
   };
 
+  useEffect(() => {
+    scrollToMessageRef.current = scrollToMessage;
+  });
+
   // handle selecting or creating a conversation from modals or sidebar
   const handleSelectConversation = (conversation) => {
     setSelectedConversation(conversation);
@@ -942,7 +1055,23 @@ function Home() {
           return;
         }
 
-        const newMessage = { ...response.message, tempId: clientId };
+        const newMessage = {
+          ...response.message,
+          // Keep sender's optimistic plaintext so sender does not re-decrypt own message
+          ...(response.message.isEncrypted && typeof tempMessage.text === 'string'
+            ? { text: tempMessage.text }
+            : {}),
+          ...(response.message.replyTo?.isEncrypted &&
+          typeof tempMessage.replyTo?.text === 'string'
+            ? {
+                replyTo: {
+                  ...response.message.replyTo,
+                  text: tempMessage.replyTo.text,
+                },
+              }
+            : {}),
+          tempId: clientId,
+        };
         setMessages((prev) =>
           prev.map((m) => (m.tempId === clientId ? newMessage : m))
         );
@@ -965,6 +1094,71 @@ function Home() {
       });
   };
 
+  // Encrypt 1-to-1 text messages (falling back to plaintext only when recipient lacks a public key)
+  const prepareAndEmitMessage = async (tempMessage) => {
+    const { tempId, sendMeta } = tempMessage;
+    if (!sendMeta) return;
+
+    const { conversation, text, replyToId, attachment } = sendMeta;
+    const myId = currentUserRef.current?._id;
+    const isDirectText = !conversation?.isGroup && !attachment && Boolean(text);
+    const peerId = isDirectText ? getDirectChatPeerId(conversation, myId) : null;
+
+    let payload;
+    if (isDirectText && peerId && myId) {
+      try {
+        const encryptedResult = await encryptMessageForPeer(myId, peerId, text);
+        if (encryptedResult.isEncrypted) {
+          payload = {
+            conversationId: conversation._id,
+            ciphertext: encryptedResult.ciphertext,
+            iv: encryptedResult.iv,
+            isEncrypted: true,
+            ...(replyToId ? { replyTo: replyToId } : {}),
+          };
+        } else {
+          payload = {
+            conversationId: conversation._id,
+            text,
+            isEncrypted: false,
+            ...(replyToId ? { replyTo: replyToId } : {}),
+          };
+        }
+      } catch (encError) {
+        console.error('Failed to encrypt message:', encError?.message || encError);
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.tempId === tempId
+              ? { ...m, status: 'failed', errorText: 'Encryption failed' }
+              : m
+          )
+        );
+        return;
+      }
+    } else {
+      payload = {
+        conversationId: conversation._id,
+        text,
+        ...(attachment ? { attachment } : {}),
+        ...(replyToId ? { replyTo: replyToId } : {}),
+      };
+    }
+
+    const readyTempMessage = {
+      ...tempMessage,
+      payload,
+      isEncrypted: Boolean(payload.isEncrypted),
+    };
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.tempId === tempId
+          ? { ...m, payload, isEncrypted: Boolean(payload.isEncrypted) }
+          : m
+      )
+    );
+    emitOptimisticMessage(readyTempMessage);
+  };
+
   // handle sending message via socket with optimistic UI
   const handleSendMessage = (text, replyTo = null, attachment = null) => {
     const cleanText = typeof text === 'string' ? text.trim() : '';
@@ -978,13 +1172,6 @@ function Home() {
           ? messagesRef.current.find((m) => m._id === replyTo) || null
           : null;
     const replyToId = replyToObj?._id || (typeof replyTo === 'string' ? replyTo : null);
-
-    const payload = {
-      conversationId: selectedConversation._id,
-      text: cleanText,
-      ...(attachment ? { attachment } : {}),
-      ...(replyToId ? { replyTo: replyToId } : {}),
-    };
 
     const myId = currentUserRef.current?._id;
     const tempMessage = {
@@ -1001,16 +1188,22 @@ function Home() {
       deliveredTo: myId ? [myId] : [],
       reactions: [],
       status: 'sending',
-      payload,
+      payload: null,
+      sendMeta: {
+        conversation: selectedConversation,
+        text: cleanText,
+        replyToId,
+        attachment,
+      },
     };
 
     setMessages((prev) => [...prev, tempMessage]);
-    emitOptimisticMessage(tempMessage);
+    prepareAndEmitMessage(tempMessage);
   };
 
   // Retry failed temporary message with the same clientId
   const handleRetryMessage = (failedMessage) => {
-    if (!failedMessage?.tempId || !failedMessage?.payload) return;
+    if (!failedMessage?.tempId) return;
     setMessages((prev) =>
       prev.map((m) =>
         m.tempId === failedMessage.tempId
@@ -1018,7 +1211,11 @@ function Home() {
           : m
       )
     );
-    emitOptimisticMessage({ ...failedMessage, status: 'sending', errorText: '' });
+    if (failedMessage.payload) {
+      emitOptimisticMessage({ ...failedMessage, status: 'sending', errorText: '' });
+    } else if (failedMessage.sendMeta) {
+      prepareAndEmitMessage({ ...failedMessage, status: 'sending', errorText: '' });
+    }
   };
 
   // Remove a failed temporary message from the active list
@@ -1107,6 +1304,123 @@ function Home() {
     }
   };
 
+  // Toggle archive state for a conversation
+  const handleToggleArchive = async (conversation) => {
+    try {
+      const response = await api.put(`/conversations/${conversation._id}/archive`);
+      const isArchived = Boolean(response.data?.isArchived);
+      setConversations((prev) =>
+        prev.map((c) =>
+          c._id === conversation._id
+            ? { ...c, isArchived, isPinned: isArchived ? false : c.isPinned }
+            : c
+        )
+      );
+      setSelectedConversation((prev) =>
+        prev && prev._id === conversation._id
+          ? { ...prev, isArchived, isPinned: isArchived ? false : prev.isPinned }
+          : prev
+      );
+      showToast(isArchived ? 'Chat archived' : 'Chat unarchived');
+    } catch (error) {
+      showToast(error.response?.data?.message || 'Failed to archive chat');
+    }
+  };
+
+  // Toggle private star on a message
+  const handleToggleStar = (messageId) =>
+    new Promise((resolve) => {
+      const activeSocket = socketRef.current;
+      if (!activeSocket || !messageId) {
+        resolve(false);
+        return;
+      }
+      activeSocket.emit('starMessage', { messageId }, (response) => {
+        if (!response?.success) {
+          showToast(response?.message || 'Failed to update star');
+          resolve(false);
+          return;
+        }
+        resolve(true);
+      });
+    });
+
+  // Update local chats and open thread after forwarding completes
+  const handleForwardDone = (results = []) => {
+    setForwardingMessage(null);
+    const succeeded = results.filter((r) => r.success && r.message);
+    const failedCount = results.length - succeeded.length;
+
+    if (succeeded.length > 0) {
+      const byConvo = new Map(
+        succeeded.map((r) => [r.conversationId?.toString(), r.message])
+      );
+      const activeId = selectedConversationRef.current?._id?.toString();
+
+      if (activeId && byConvo.has(activeId)) {
+        const activeMsg = byConvo.get(activeId);
+        setMessages((prev) => {
+          const idStr = (activeMsg._id || activeMsg.id)?.toString();
+          if (prev.some((m) => (m._id || m.id)?.toString() === idStr)) return prev;
+          return [...prev, activeMsg];
+        });
+      }
+
+      setConversations((prev) => {
+        const updated = [];
+        const untouched = [];
+        for (const convo of prev) {
+          const cId = (convo._id || convo.id)?.toString();
+          const msg = byConvo.get(cId);
+          if (msg) {
+            updated.push({
+              ...convo,
+              lastMessage: msg,
+              updatedAt: msg.createdAt || new Date().toISOString(),
+            });
+          } else {
+            untouched.push(convo);
+          }
+        }
+        return [...updated, ...untouched];
+      });
+    }
+
+    if (succeeded.length > 0 && failedCount === 0) {
+      showToast(
+        succeeded.length === 1  
+          ? 'Message forwarded'
+          : `Forwarded to ${succeeded.length} chats`,
+        'success'
+      );
+    } else if (succeeded.length > 0) {
+      showToast(`Forwarded to ${succeeded.length}, failed ${failedCount}`);
+    } else if (results.length > 0) {
+      showToast(results[0].message || 'Could not forward message');
+    }
+  };
+
+  // Open chat from a starred message and scroll to that message
+  const handleJumpToStarredMessage = (item) => {
+    const convoId = (item.conversationId?._id || item.conversationId)?.toString();
+    const msgId = (item._id || item.id)?.toString();
+    setStarredOpen(false);
+    if (!convoId || !msgId) return;
+
+    if (selectedConversationRef.current?._id?.toString() === convoId) {
+      scrollToMessage(msgId);
+      return;
+    }
+
+    const targetConvo = conversationsRef.current.find(
+      (c) => (c._id || c.id)?.toString() === convoId
+    );
+    if (targetConvo) {
+      pendingScrollRef.current = { conversationId: convoId, messageId: msgId };
+      handleSelectConversation(targetConvo);
+    }
+  };
+
   // Update logged-in user state and localStorage after profile edits
   const handleUserChange = (updatedUser) => {
     if (!updatedUser) return;
@@ -1158,6 +1472,7 @@ function Home() {
   // handle user logout
   const handleLogout = () => {
     clearDrafts();
+    clearE2eeMemoryCaches();
     disconnectSocket();
     localStorage.removeItem('token');
     localStorage.removeItem('user');
@@ -1199,6 +1514,8 @@ function Home() {
           onToggleSound={handleToggleSound}
           onTogglePin={handleTogglePin}
           onToggleMute={handleToggleMute}
+          onToggleArchive={handleToggleArchive}
+          onOpenStarred={() => setStarredOpen(true)}
           onOpenMyProfile={() => setMyProfileOpen(true)}
           socketStatus={socketStatus}
           theme={theme}
@@ -1238,6 +1555,8 @@ function Home() {
           onNotify={showToast}
           blockedIds={blockedIds}
           onUnblock={handleUnblock}
+          onForwardMessage={(msg) => setForwardingMessage(msg)}
+          onToggleStar={handleToggleStar}
           typingUser={
             selectedConversation && typingInfo?.conversationId === selectedConversation._id
               ? typingInfo.name
@@ -1323,6 +1642,28 @@ function Home() {
 
       {/* Global Toast Banner */}
       <Toast toast={toast} onDismiss={() => setToast(null)} />
+
+      {/* Forward Message Modal */}
+      {forwardingMessage && (
+        <ForwardModal
+          message={forwardingMessage}
+          conversations={conversations}
+          myId={currentUser?._id}
+          onlineUserIds={onlineUserIds}
+          onClose={() => setForwardingMessage(null)}
+          onDone={handleForwardDone}
+        />
+      )}
+
+      {/* Starred Messages Modal */}
+      {starredOpen && (
+        <StarredMessagesModal
+          myId={currentUser?._id}
+          onClose={() => setStarredOpen(false)}
+          onJumpToMessage={handleJumpToStarredMessage}
+          onUnstar={handleToggleStar}
+        />
+      )}
     </div>
   );
 }
