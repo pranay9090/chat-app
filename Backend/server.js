@@ -50,7 +50,17 @@ app.set('io', io);
 initSocket(io);
 
 // Security headers and CORS for Express REST routes
-app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
+app.use(
+  helmet({
+    crossOriginResourcePolicy: { policy: 'cross-origin' },
+    contentSecurityPolicy: {
+      directives: {
+        ...helmet.contentSecurityPolicy.getDefaultDirectives(),
+        'img-src': ["'self'", 'data:', 'blob:', 'https://res.cloudinary.com'],
+      },
+    },
+  })
+);
 app.use(
   cors({
     origin: allowedOrigins,
