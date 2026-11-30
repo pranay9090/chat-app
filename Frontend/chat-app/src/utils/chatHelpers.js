@@ -242,6 +242,18 @@ export const formatLastSeen = (dateString) => {
   return `Last seen ${dateStr} at ${timeStr}`;
 };
 
+const SENDER_COLORS = ['#A9B6E0', '#E0B4A9', '#A9E0C4', '#E0D6A9', '#C9A9E0', '#A9D6E0'];
+
+// Pick a muted color for a group sender from their user id
+export const getSenderColor = (userId) => {
+  const str = (userId || '').toString();
+  let sum = 0;
+  for (let i = 0; i < str.length; i += 1) {
+    sum += str.charCodeAt(i);
+  }
+  return SENDER_COLORS[sum % 6];
+};
+
 // Format date/time for search results
 export const formatSearchTime = (dateString) => {
   if (!dateString) return '';

@@ -1,6 +1,7 @@
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
 import { X, Check } from 'lucide-react';
 import api from '../api/api';
+import { useUserSearch } from '../hooks/useUserSearch';
 import Avatar from './Avatar';
 import './NewGroupModal.css';
 
@@ -8,39 +9,11 @@ import './NewGroupModal.css';
 function NewGroupModal({ isOpen, onClose, onSelectConversation }) {
   const [groupName, setGroupName] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
-  const [users, setUsers] = useState([]);
   const [selectedUsers, setSelectedUsers] = useState([]);
-  const [loading, setLoading] = useState(false);
   const [creatingGroup, setCreatingGroup] = useState(false);
   const [serverError, setServerError] = useState('');
 
-  // Fetch users with 300ms debounce when modal is open
-  useEffect(() => {
-    if (!isOpen) return;
-
-    const debounceTimer = setTimeout(async () => {
-      setLoading(true);
-      try {
-        const trimmed = searchTerm.trim();
-        const response = await api.get('/users', {
-          params: trimmed ? { search: trimmed } : {},
-        });
-
-        const list = Array.isArray(response.data)
-          ? response.data
-          : response.data?.users || [];
-
-        setUsers(list);
-      } catch (error) {
-        console.error('Error fetching users for group:', error);
-        setUsers([]);
-      } finally {
-        setLoading(false);
-      }
-    }, 300);
-
-    return () => clearTimeout(debounceTimer);
-  }, [searchTerm, isOpen]);
+  const { users, loading } = useUserSearch(isOpen, searchTerm);
 
   // Toggle user selection
   const handleToggleUser = (user) => {
@@ -175,7 +148,17 @@ function NewGroupModal({ isOpen, onClose, onSelectConversation }) {
 
           <div className="new-group-user-list">
             {loading ? (
-              <div className="new-group-status">Loading users...</div>
+              <div className="modal-skeleton-list" aria-label="Loading users">
+                {[0, 1, 2, 3].map((idx) => (
+                  <div key={idx} className="modal-skeleton-row">
+                    <span className="modal-skeleton-avatar skeleton-shimmer" />
+                    <div className="modal-skeleton-lines">
+                      <span className="modal-skeleton-line modal-skeleton-line-lg skeleton-shimmer" />
+                      <span className="modal-skeleton-line modal-skeleton-line-sm skeleton-shimmer" />
+                    </div>
+                  </div>
+                ))}
+              </div>
             ) : users.length === 0 ? (
               <div className="new-group-status">No users found</div>
             ) : (

@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useLayoutEffect, Fragment } from 'react';
+import { useState, useRef, useEffect, useLayoutEffect, useMemo, Fragment } from 'react';
 import {
   ArrowLeft,
   Search,
@@ -8,21 +8,43 @@ import {
   Smile,
   Reply,
   Pencil,
+  ChevronUp,
   ChevronDown,
   Send,
   Check,
   CheckCheck,
   MessageSquare,
+  Copy,
+  Clock,
+  Hand,
+  Heart,
+  Coffee,
+  Paperclip,
+  Image as ImageIcon,
+  FileText,
+  Download,
+  AlertCircle,
 } from 'lucide-react';
 import api from '../api/api';
 import Avatar from './Avatar';
 import ConfirmModal from './ConfirmModal';
-import emojiList from '../utils/emojiList';
+import AttachmentPreviewModal from './AttachmentPreviewModal';
+import ImageLightbox from './ImageLightbox';
+import { EMOJI_CATEGORIES } from '../utils/emojiList';
+import { getDraft, setDraft } from '../utils/draftStore';
+import { renderMessageText } from '../utils/linkify';
+import {
+  validateFile,
+  formatFileSize,
+  getFileLabel,
+  getAttachmentPreview,
+} from '../utils/fileHelpers';
 import {
   getOtherMember,
   getChatName,
   getChatAvatarName,
   getChatAvatar,
+  getSenderColor,
   formatMessageTime,
   formatLastSeen,
   formatSearchTime,
@@ -32,16 +54,14 @@ import {
 import './ChatWindow.css';
 
 const QUICK_REACTIONS = ['👍', '❤️', '😂', '😮', '😢'];
-const SENDER_TONES = ['indigo', 'emerald', 'amber', 'rose', 'violet'];
 
-// Deterministic tone class for group sender names without inline styles
-const getSenderToneClass = (seed) => {
-  const str = (seed || '?').toString().trim();
-  let hash = 0;
-  for (let i = 0; i < str.length; i += 1) {
-    hash = (hash * 31 + str.charCodeAt(i)) | 0;
-  }
-  return `tone-${SENDER_TONES[Math.abs(hash) % SENDER_TONES.length]}`;
+// Check if two messages belong to the same sender run in a group chat
+const isSameSenderRun = (a, b) => {
+  if (!a || !b || a.isSystem || b.isSystem) return false;
+  if (isDifferentDay(a.createdAt, b.createdAt)) return false;
+  const senderA = (a.sender?._id || a.sender)?.toString();
+  const senderB = (b.sender?._id || b.sender)?.toString();
+  return Boolean(senderA && senderB && senderA === senderB);
 };
 
 // Group consecutive non-system messages from the same sender within 5 minutes
@@ -71,14 +91,44 @@ const renderSearchMatch = (text, query) => {
   );
 };
 
+// Wrap matching search substring inside plain text with <mark>
+const renderHighlightedChunk = (chunk, query) => {
+  if (!query || query.trim().length < 2 || !chunk) return chunk;
+  const escaped = query.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const regex = new RegExp(`(${escaped})`, 'ig');
+  const parts = chunk.split(regex);
+  return parts.map((part, idx) =>
+    idx % 2 === 1 ? (
+      <mark key={idx} className="chat-search-highlight">
+        {part}
+      </mark>
+    ) : (
+      part
+    )
+  );
+};
+
+// Safely read recently used emojis from localStorage
+const loadRecentEmojis = () => {
+  try {
+    const raw = JSON.parse(localStorage.getItem('recentEmojis') || '[]');
+    return Array.isArray(raw) ? raw.slice(0, 14) : [];
+  } catch {
+    return [];
+  }
+};
+
 // ChatWindow component
 function ChatWindow({
   selectedConversation,
   messages = [],
+  messagesLoading = false,
   currentUser,
   onlineUserIds = [],
   lastSeenMap = {},
   onSendMessage,
+  onRetryMessage,
+  onDeleteTempMessage,
   onBack,
   onDeleteChat,
   onOpenGroupInfo,
@@ -90,23 +140,84 @@ function ChatWindow({
   onScrollToMessage,
   socket,
   onNotify,
+  blockedIds = [],
+  onUnblock,
   typingUser,
 }) {
-  const [inputText, setInputText] = useState('');
+  const [inputText, setInputText] = useState(() =>
+    selectedConversation?._id ? getDraft(selectedConversation._id) : ''
+  );
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [deleteMessageId, setDeleteMessageId] = useState(null);
   const [replyingTo, setReplyingTo] = useState(null);
   const [editingMessage, setEditingMessage] = useState(null);
   const [emojiPickerOpen, setEmojiPickerOpen] = useState(false);
+  const [emojiSearch, setEmojiSearch] = useState('');
+  const [activeEmojiCategory, setActiveEmojiCategory] = useState('smileys');
+  const [recentEmojis, setRecentEmojis] = useState(() => loadRecentEmojis());
+  const [attachMenuOpen, setAttachMenuOpen] = useState(false);
+  const [pendingFile, setPendingFile] = useState(null);
+  const [isDragging, setIsDragging] = useState(false);
+  const [lightboxIndex, setLightboxIndex] = useState(null);
   const [activeToolbarId, setActiveToolbarId] = useState(null);
   const [openReactionId, setOpenReactionId] = useState(null);
+  const [copiedMsgId, setCopiedMsgId] = useState(null);
+  const [contextMenu, setContextMenu] = useState(null);
+  const copyTimerRef = useRef(null);
+  const [messageInfoTarget, setMessageInfoTarget] = useState(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState([]);
+  const [searchResultsOpen, setSearchResultsOpen] = useState(false);
+  const [activeSearchIndex, setActiveSearchIndex] = useState(0);
   const [searching, setSearching] = useState(false);
+  const searchInputRef = useRef(null);
+  const photoInputRef = useRef(null);
+  const docInputRef = useRef(null);
+  const dragCounterRef = useRef(0);
   const [isNearBottom, setIsNearBottom] = useState(true);
-  const [newMessagesCount, setNewMessagesCount] = useState(0);
+  const [unreadSinceId, setUnreadSinceId] = useState(null);
   const [now, setNow] = useState(() => Date.now());
+
+  // All non-deleted image messages in this chat for lightbox navigation
+  const chatImages = useMemo(
+    () => messages.filter((m) => !m.isDeleted && m.attachment?.kind === 'image'),
+    [messages]
+  );
+
+  // Close attachment menu on outside click or Escape
+  useEffect(() => {
+    if (!attachMenuOpen) return;
+    const handleDocClick = () => setAttachMenuOpen(false);
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') setAttachMenuOpen(false);
+    };
+    document.addEventListener('click', handleDocClick, { once: true });
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('click', handleDocClick);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [attachMenuOpen]);
+
+  // Count new incoming messages received while scrolled above bottom
+  const newMessagesCount = useMemo(() => {
+    if (isNearBottom || !unreadSinceId || messages.length === 0) return 0;
+    const anchorIndex = messages.findIndex(
+      (m) => (m._id || m.id)?.toString() === unreadSinceId
+    );
+    if (anchorIndex === -1) return 0;
+    const myId = currentUser?._id?.toString();
+    let count = 0;
+    for (let i = anchorIndex + 1; i < messages.length; i += 1) {
+      const msg = messages[i];
+      const senderId = (msg.sender?._id || msg.sender)?.toString();
+      if (!msg.isSystem && (!myId || senderId !== myId)) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [isNearBottom, unreadSinceId, messages, currentUser?._id]);
   const messagesAreaRef = useRef(null);
   const messagesEndRef = useRef(null);
   const inputRef = useRef(null);
@@ -128,11 +239,60 @@ function ChatWindow({
     el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
   };
 
+  // Resize textarea on mount when restoring a saved multiline draft
+  useLayoutEffect(() => {
+    if (inputRef.current && inputRef.current.value) {
+      resizeComposer();
+    }
+  }, [selectedConversation?._id]);
+
   // Keep current time updated for 15-minute edit window check
   useEffect(() => {
     const interval = setInterval(() => setNow(Date.now()), 30000);
     return () => clearInterval(interval);
   }, []);
+
+  // Open/focus in-chat search on Ctrl+F / Cmd+F event
+  useEffect(() => {
+    const handleOpenSearch = () => {
+      if (!selectedConversation?._id) return;
+      setSearchOpen(true);
+      requestAnimationFrame(() => {
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      });
+    };
+    window.addEventListener('open-chat-search', handleOpenSearch);
+    return () => window.removeEventListener('open-chat-search', handleOpenSearch);
+  }, [selectedConversation?._id]);
+
+  // Close open message toolbar, reaction popover, context menu, or message info on Escape
+  useEffect(() => {
+    if (!activeToolbarId && !openReactionId && !contextMenu && !messageInfoTarget) return;
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        setActiveToolbarId(null);
+        setOpenReactionId(null);
+        setContextMenu(null);
+        setMessageInfoTarget(null);
+      }
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [activeToolbarId, openReactionId, contextMenu, messageInfoTarget]);
+
+  // Close message context menu on outside click or message area scroll
+  useEffect(() => {
+    if (!contextMenu) return;
+    const closeMenu = () => setContextMenu(null);
+    const areaEl = messagesAreaRef.current;
+    document.addEventListener('click', closeMenu);
+    areaEl?.addEventListener('scroll', closeMenu);
+    return () => {
+      document.removeEventListener('click', closeMenu);
+      areaEl?.removeEventListener('scroll', closeMenu);
+    };
+  }, [contextMenu]);
 
   // Handle initial instant scroll, prepend scroll preservation, and new message scroll
   useLayoutEffect(() => {
@@ -180,8 +340,6 @@ function ChatWindow({
 
       if (isMine || isNearBottomRef.current) {
         messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-      } else if (!lastMsg.isSystem) {
-        setNewMessagesCount((prev) => prev + 1);
       }
 
       prevFirstMsgIdRef.current = firstMsgId;
@@ -199,7 +357,11 @@ function ChatWindow({
     setIsNearBottom(nearBottom);
 
     if (nearBottom) {
-      setNewMessagesCount(0);
+      if (unreadSinceId !== null) setUnreadSinceId(null);
+    } else if (!unreadSinceId && messages.length > 0) {
+      const last = messages[messages.length - 1];
+      const lastId = (last._id || last.id)?.toString();
+      if (lastId) setUnreadSinceId(lastId);
     }
 
     if (el.scrollTop < 80 && hasMore && !loadingOlder && savedScrollHeightRef.current === null) {
@@ -211,7 +373,7 @@ function ChatWindow({
   // Smooth scroll to bottom and reset unread pill count
   const handleScrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-    setNewMessagesCount(0);
+    setUnreadSinceId(null);
     isNearBottomRef.current = true;
     setIsNearBottom(true);
   };
@@ -236,6 +398,7 @@ function ChatWindow({
         setSearchOpen(false);
         setSearchQuery('');
         setSearchResults([]);
+        setSearchResultsOpen(false);
       }
     };
 
@@ -257,7 +420,10 @@ function ChatWindow({
           `/messages/${selectedConversation._id}/search?q=${encodeURIComponent(trimmed)}`
         );
         if (!active) return;
-        setSearchResults(Array.isArray(res.data) ? res.data : []);
+        const list = Array.isArray(res.data) ? res.data : [];
+        setSearchResults(list);
+        setActiveSearchIndex(0);
+        setSearchResultsOpen(true);
       } catch (error) {
         console.error('Failed to search messages:', error);
         if (active) setSearchResults([]);
@@ -305,10 +471,13 @@ function ChatWindow({
     return () => document.removeEventListener('keydown', handleKeyDown);
   }, [editingMessage]);
 
-  // handle typing keystrokes and resize composer
+  // handle typing keystrokes, save draft, and resize composer
   const handleInputChange = (event) => {
     const value = event.target.value;
     setInputText(value);
+    if (!editingMessage && selectedConversation?._id) {
+      setDraft(selectedConversation._id, value);
+    }
     resizeComposer();
 
     if (!selectedConversation?._id || !socket) return;
@@ -335,8 +504,127 @@ function ChatWindow({
     }, 1500);
   };
 
+  // Save emoji to recent history in localStorage
+  const recordRecentEmoji = (emoji) => {
+    if (!emoji) return;
+    setRecentEmojis((prev) => {
+      const next = [emoji, ...prev.filter((e) => e !== emoji)].slice(0, 14);
+      try {
+        localStorage.setItem('recentEmojis', JSON.stringify(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+  };
+
+  // Validate chosen file before opening preview modal
+  const handleChosenFile = (file) => {
+    if (!file) return;
+    const validationError = validateFile(file);
+    if (validationError) {
+      onNotify?.(validationError);
+      return;
+    }
+    setPendingFile(file);
+  };
+
+  // Send uploaded attachment with optional caption via existing sendMessage flow
+  const handleSendAttachment = (attachment, caption) => {
+    onSendMessage(caption, replyingTo || null, attachment);
+    setReplyingTo(null);
+  };
+
+  // Handle clipboard image paste inside composer
+  const handleComposerPaste = (event) => {
+    const items = event.clipboardData?.items;
+    if (!items) return;
+    for (let i = 0; i < items.length; i += 1) {
+      if (items[i].type?.startsWith('image/')) {
+        const pastedFile = items[i].getAsFile();
+        if (pastedFile) {
+          event.preventDefault();
+          handleChosenFile(pastedFile);
+          return;
+        }
+      }
+    }
+  };
+
+  // Open image lightbox at clicked chat message
+  const openLightboxForMessage = (msgId) => {
+    const idx = chatImages.findIndex((m) => (m._id || m.id)?.toString() === msgId);
+    if (idx !== -1) {
+      setLightboxIndex(idx);
+    }
+  };
+
+  // Copy text to clipboard with hidden textarea fallback
+  const copyTextToClipboard = async (text) => {
+    if (!text) return;
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return;
+      } catch {
+        // Fall back to execCommand when clipboard API fails
+      }
+    }
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.opacity = '0';
+    textarea.style.pointerEvents = 'none';
+    document.body.appendChild(textarea);
+    textarea.select();
+    try {
+      document.execCommand('copy');
+    } finally {
+      document.body.removeChild(textarea);
+    }
+  };
+
+  // Copy message text from toolbar and show check mark for 1.5s
+  const handleToolbarCopy = async (messageId, text) => {
+    if (!text) return;
+    await copyTextToClipboard(text);
+    setCopiedMsgId(messageId);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => setCopiedMsgId(null), 1500);
+  };
+
+  // Copy message text to clipboard with toast confirmation
+  const handleCopyMessageText = async (text) => {
+    if (!text) return;
+    await copyTextToClipboard(text);
+    onNotify?.('Message copied', 'success');
+    setContextMenu(null);
+    setActiveToolbarId(null);
+  };
+
+  // Clear copy feedback timer on unmount
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  // Navigate between search results using Prev/Next arrows or Enter
+  const handleStepSearch = (direction) => {
+    if (searchResults.length === 0) return;
+    const nextIdx =
+      (activeSearchIndex + direction + searchResults.length) % searchResults.length;
+    setActiveSearchIndex(nextIdx);
+    const targetMsg = searchResults[nextIdx];
+    if (targetMsg?._id) {
+      onScrollToMessage?.(targetMsg._id);
+    }
+  };
+
   // Emit reaction toggle for a message
   const handleReact = (messageId, emoji) => {
+    recordRecentEmoji(emoji);
     socket?.emit('reactToMessage', { messageId, emoji }, (res) => {
       if (res && !res.success) {
         onNotify?.(res.message || 'Failed to react');
@@ -344,6 +632,7 @@ function ChatWindow({
     });
     setOpenReactionId(null);
     setActiveToolbarId(null);
+    setContextMenu(null);
   };
 
   // Open confirmation modal before deleting a message
@@ -398,8 +687,9 @@ function ChatWindow({
       return;
     }
 
-    onSendMessage(inputText.trim(), replyingTo?._id || null);
+    onSendMessage(inputText.trim(), replyingTo || null);
     setInputText('');
+    setDraft(selectedConversation?._id, '');
     setReplyingTo(null);
     if (inputRef.current) inputRef.current.style.height = 'auto';
   };
@@ -439,6 +729,11 @@ function ChatWindow({
     !selectedConversation.isGroup && otherUser?._id
       ? onlineUserIds.some((id) => id?.toString() === otherUser._id.toString())
       : false;
+  const isOtherBlocked = Boolean(
+    !selectedConversation.isGroup &&
+    otherUser?._id &&
+    blockedIds.includes(otherUser._id.toString())
+  );
 
   const handleHeaderProfileClick = () => {
     if (selectedConversation.isGroup) {
@@ -454,8 +749,41 @@ function ChatWindow({
       onClick={() => {
         setActiveToolbarId(null);
         setOpenReactionId(null);
+        setContextMenu(null);
+      }}
+      onDragEnter={(e) => {
+        if (isOtherBlocked || !e.dataTransfer?.types?.includes('Files')) return;
+        e.preventDefault();
+        dragCounterRef.current += 1;
+        setIsDragging(true);
+      }}
+      onDragOver={(e) => {
+        if (isOtherBlocked || !e.dataTransfer?.types?.includes('Files')) return;
+        e.preventDefault();
+      }}
+      onDragLeave={(e) => {
+        if (isOtherBlocked || !e.dataTransfer?.types?.includes('Files')) return;
+        e.preventDefault();
+        dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
+        if (dragCounterRef.current === 0) setIsDragging(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        dragCounterRef.current = 0;
+        setIsDragging(false);
+        if (isOtherBlocked) return;
+        const dropped = e.dataTransfer?.files?.[0];
+        if (dropped) handleChosenFile(dropped);
       }}
     >
+      {isDragging && (
+        <div className="chat-drop-overlay">
+          <div className="chat-drop-box">
+            <Paperclip size={26} strokeWidth={1.75} />
+            <span>Drop a file to send</span>
+          </div>
+        </div>
+      )}
       {/* Top Header */}
       <header className="chatwindow-header">
         <div className="header-left">
@@ -530,11 +858,12 @@ function ChatWindow({
                 setSearchOpen(false);
                 setSearchQuery('');
                 setSearchResults([]);
+                setSearchResultsOpen(false);
               } else {
                 setSearchOpen(true);
               }
             }}
-            title="Search in chat"
+            title="Search in chat (Ctrl+F)"
             aria-label="Search in chat"
           >
             <Search size={17} strokeWidth={1.75} />
@@ -570,22 +899,61 @@ function ChatWindow({
           <div className="chat-search-bar">
             <Search size={15} strokeWidth={1.75} className="chat-search-icon" />
             <input
+              ref={searchInputRef}
               type="text"
               className="chat-search-input"
               placeholder="Search in this chat..."
               value={searchQuery}
+              onFocus={() => {
+                if (searchResults.length > 0) setSearchResultsOpen(true);
+              }}
               onChange={(e) => {
                 const val = e.target.value;
                 setSearchQuery(val);
                 if (val.trim().length < 2) {
                   setSearchResults([]);
+                  setSearchResultsOpen(false);
                   setSearching(false);
                 } else {
                   setSearching(true);
+                  setSearchResultsOpen(true);
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && searchResults.length > 0) {
+                  e.preventDefault();
+                  handleStepSearch(e.shiftKey ? -1 : 1);
                 }
               }}
               autoFocus
             />
+
+            {searchQuery.trim().length >= 2 && !searching && searchResults.length > 0 && (
+              <div className="chat-search-nav">
+                <span className="chat-search-count">
+                  {activeSearchIndex + 1} of {searchResults.length}
+                </span>
+                <button
+                  type="button"
+                  className="chat-search-nav-btn"
+                  onClick={() => handleStepSearch(-1)}
+                  title="Previous match (Shift+Enter)"
+                  aria-label="Previous match"
+                >
+                  <ChevronUp size={15} strokeWidth={1.75} />
+                </button>
+                <button
+                  type="button"
+                  className="chat-search-nav-btn"
+                  onClick={() => handleStepSearch(1)}
+                  title="Next match (Enter)"
+                  aria-label="Next match"
+                >
+                  <ChevronDown size={15} strokeWidth={1.75} />
+                </button>
+              </div>
+            )}
+
             <button
               type="button"
               className="chat-search-close-btn"
@@ -593,6 +961,7 @@ function ChatWindow({
                 setSearchOpen(false);
                 setSearchQuery('');
                 setSearchResults([]);
+                setSearchResultsOpen(false);
               }}
               aria-label="Close search"
             >
@@ -600,14 +969,14 @@ function ChatWindow({
             </button>
           </div>
 
-          {searchQuery.trim().length >= 2 && (
+          {searchOpen && searchResultsOpen && searchQuery.trim().length >= 2 && (
             <div className="chat-search-results">
               {searching ? (
                 <div className="chat-search-status">Searching...</div>
               ) : searchResults.length === 0 ? (
                 <div className="chat-search-status">No messages found</div>
               ) : (
-                searchResults.map((resMsg) => {
+                searchResults.map((resMsg, idx) => {
                   const resSenderId = (resMsg.sender?._id || resMsg.sender)?.toString();
                   const isMyRes =
                     currentUser?._id && resSenderId === currentUser._id.toString();
@@ -618,11 +987,10 @@ function ChatWindow({
                   return (
                     <div
                       key={resMsg._id}
-                      className="search-result-row"
+                      className={`search-result-row ${idx === activeSearchIndex ? 'is-active' : ''}`}
                       onClick={() => {
-                        setSearchOpen(false);
-                        setSearchQuery('');
-                        setSearchResults([]);
+                        setActiveSearchIndex(idx);
+                        setSearchResultsOpen(false);
                         onScrollToMessage?.(resMsg._id);
                       }}
                     >
@@ -652,10 +1020,22 @@ function ChatWindow({
           onScroll={handleMessagesScroll}
         >
           {loadingOlder && (
-            <div className="loading-older-indicator">Loading older messages...</div>
+            <div className="chat-older-skeletons" aria-label="Loading older messages">
+              <div className="chat-skeleton-bubble is-received is-older skeleton-shimmer" />
+              <div className="chat-skeleton-bubble is-sent is-older skeleton-shimmer" />
+            </div>
           )}
 
-          {messages.length === 0 && !typingUser ? (
+          {messagesLoading ? (
+            <div className="chat-skeleton-stream" aria-label="Loading messages">
+              <div className="chat-skeleton-bubble is-received skeleton-shimmer" />
+              <div className="chat-skeleton-bubble is-received is-short skeleton-shimmer" />
+              <div className="chat-skeleton-bubble is-sent skeleton-shimmer" />
+              <div className="chat-skeleton-bubble is-received is-wide skeleton-shimmer" />
+              <div className="chat-skeleton-bubble is-sent is-short skeleton-shimmer" />
+              <div className="chat-skeleton-bubble is-sent skeleton-shimmer" />
+            </div>
+          ) : messages.length === 0 && !typingUser ? (
             <div className="chat-empty-conversation">
               <div className="chat-empty-icon-wrap">
                 <MessageSquare size={24} strokeWidth={1.75} />
@@ -679,7 +1059,7 @@ function ChatWindow({
                 // System message row without bubble, ticks, toolbar, or reactions
                 if (message.isSystem) {
                   return (
-                    <Fragment key={messageId}>
+                    <Fragment key={message.tempId || messageId}>
                       {showDateSeparator && dateLabel && (
                         <div className="chat-date-separator">
                           <span className="date-separator-pill">{dateLabel}</span>
@@ -711,17 +1091,53 @@ function ChatWindow({
                         : 'msg-group-middle';
 
                 const senderId = message.sender?._id || message.sender;
-                const isMe = senderId?.toString() === currentUser?._id?.toString();
+                const senderIdStr = senderId?.toString();
+                const isMe = senderIdStr === currentUser?._id?.toString();
                 const senderName = message.sender?.name || 'Member';
-                const senderToneClass = getSenderToneClass(senderId || senderName);
+                const isGroupOther = Boolean(selectedConversation.isGroup && !isMe);
+
+                // Group consecutive messages from the same sender in group chats
+                const inRunPrev =
+                  isGroupOther &&
+                  !showDateSeparator &&
+                  isSameSenderRun(previousMessage, message);
+                const inRunNext =
+                  isGroupOther &&
+                  Boolean(nextMessage) &&
+                  !isDifferentDay(nextMessage.createdAt, message.createdAt) &&
+                  isSameSenderRun(message, nextMessage);
+                const isFirstInRun = !inRunPrev;
+                const isLastInRun = !inRunNext;
+                const runPosClass =
+                  isFirstInRun && isLastInRun
+                    ? 'group-run-single'
+                    : isFirstInRun
+                      ? 'group-run-first'
+                      : isLastInRun
+                        ? 'group-run-last'
+                        : 'group-run-middle';
+
+                const memberObj = isGroupOther
+                  ? (selectedConversation.members || []).find(
+                      (m) => (m?._id || m)?.toString() === senderIdStr
+                    )
+                  : null;
+                const hasCopyableText = Boolean(message.text && message.text.trim());
+                const highlightChunk =
+                  searchOpen && searchQuery.trim().length >= 2
+                    ? (chunk) => renderHighlightedChunk(chunk, searchQuery)
+                    : undefined;
                 const canEdit =
                   isMe &&
                   !message.isDeleted &&
+                  !message.attachment &&
                   now - new Date(message.createdAt).getTime() < 15 * 60 * 1000;
 
-                // check if message is delivered to all members
+                // check delivery and read status across members
+                const readCount = message.readBy?.length || 0;
                 const deliveredCount = message.deliveredTo?.length || 0;
                 const totalMembers = selectedConversation.members?.length || 2;
+                const isReadByAll = readCount >= totalMembers;
                 const isDeliveredToAll = deliveredCount >= totalMembers;
 
                 // Group reactions by emoji
@@ -753,9 +1169,13 @@ function ChatWindow({
                 const isToolbarActive = activeToolbarId === messageId;
                 const isReactionOpen = openReactionId === messageId;
                 const isHighlighted = highlightedMsgId === messageId;
+                const isTempPending =
+                  message.status === 'sending' || message.status === 'failed';
+                const isSending = isMe && message.status === 'sending';
+                const isFailed = isMe && message.status === 'failed';
 
                 return (
-                  <Fragment key={messageId}>
+                  <Fragment key={message.tempId || messageId}>
                     {showDateSeparator && dateLabel && (
                       <div className="chat-date-separator">
                         <span className="date-separator-pill">{dateLabel}</span>
@@ -764,24 +1184,70 @@ function ChatWindow({
 
                     <div
                       id={`msg-${messageId}`}
-                      className={`message-wrapper ${isMe ? 'message-sent' : 'message-received'} ${groupPosClass} ${isToolbarActive || isReactionOpen ? 'toolbar-active' : ''} ${isHighlighted ? 'message-highlighted' : ''}`}
+                      className={`message-wrapper ${isMe ? 'message-sent' : 'message-received'} ${isGroupOther ? `has-group-avatar ${runPosClass}` : groupPosClass} ${isToolbarActive || isReactionOpen ? 'toolbar-active' : ''} ${isHighlighted ? 'message-highlighted' : ''}`}
                     >
-                      {selectedConversation.isGroup && !isMe && isFirstInGroup && (
-                        <span className={`message-sender-name ${senderToneClass}`}>
+                      {isGroupOther && isFirstInRun && (
+                        <span
+                          className="message-sender-name"
+                          style={{ color: getSenderColor(senderIdStr) }}
+                        >
                           {senderName}
                         </span>
                       )}
 
                       <div className="message-bubble-row">
+                        {isGroupOther && (
+                          <div className="message-avatar-col">
+                            {isLastInRun ? (
+                              memberObj ? (
+                                <button
+                                  type="button"
+                                  className="message-avatar-btn"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onOpenUserProfile?.(senderIdStr);
+                                  }}
+                                  aria-label={`View ${memberObj.name || senderName} profile`}
+                                >
+                                  <Avatar
+                                    name={memberObj.name || senderName}
+                                    src={memberObj.avatar}
+                                    seed={senderIdStr || senderName}
+                                    size={32}
+                                  />
+                                </button>
+                              ) : (
+                                <Avatar
+                                  name={senderName}
+                                  seed={senderIdStr || senderName}
+                                  size={32}
+                                />
+                              )
+                            ) : (
+                              <span className="message-avatar-spacer" aria-hidden="true" />
+                            )}
+                          </div>
+                        )}
                         <div
-                          className="message-bubble"
+                          className={`message-bubble ${!message.isDeleted && message.attachment?.kind === 'image' ? 'has-image' : ''} ${isSending ? 'is-sending' : ''}`}
                           onClick={(e) => {
-                            if (message.isDeleted) return;
+                            if (message.isDeleted || isTempPending) return;
                             e.stopPropagation();
+                            setContextMenu(null);
                             setActiveToolbarId((prev) =>
                               prev === messageId ? null : messageId
                             );
                             setOpenReactionId(null);
+                          }}
+                          onContextMenu={(e) => {
+                            if (message.isDeleted || isTempPending) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            const x = Math.min(e.clientX, window.innerWidth - 216);
+                            const y = Math.min(e.clientY, window.innerHeight - 280);
+                            setActiveToolbarId(null);
+                            setOpenReactionId(null);
+                            setContextMenu({ message, x, y, canEdit, isMe });
                           }}
                         >
                           {!message.isDeleted && replyObj && (
@@ -792,25 +1258,109 @@ function ChatWindow({
                                 handleJumpToMessage(replyId);
                               }}
                             >
-                              <span className="quoted-sender-name">{replySenderName}</span>
-                              <span
-                                className={`quoted-message-text ${replyObj.isDeleted ? 'quoted-deleted' : ''}`}
-                              >
-                                {replyObj.isDeleted
-                                  ? 'This message was deleted'
-                                  : replyObj.text}
-                              </span>
+                              <div className="quoted-text-col">
+                                <span className="quoted-sender-name">{replySenderName}</span>
+                                <span
+                                  className={`quoted-message-text ${replyObj.isDeleted ? 'quoted-deleted' : ''}`}
+                                >
+                                  {replyObj.isDeleted
+                                    ? 'This message was deleted'
+                                    : getAttachmentPreview(replyObj)}
+                                </span>
+                              </div>
+                              {!replyObj.isDeleted && replyObj.attachment?.kind === 'image' && (
+                                <img
+                                  src={replyObj.attachment.url}
+                                  alt=""
+                                  className="quoted-thumb"
+                                />
+                              )}
                             </div>
                           )}
 
                           {message.isDeleted ? (
                             <p className="message-deleted-text">This message was deleted</p>
-                          ) : (
-                            <p className="message-text">{message.text}</p>
+                          ) : message.attachment?.kind === 'image' ? (
+                            <>
+                              <div
+                                className="message-image-wrap"
+                                style={
+                                  message.attachment.width && message.attachment.height
+                                    ? {
+                                        aspectRatio: `${message.attachment.width} / ${message.attachment.height}`,
+                                      }
+                                    : undefined
+                                }
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openLightboxForMessage(messageId);
+                                }}
+                              >
+                                <img
+                                  src={message.attachment.url}
+                                  alt={message.attachment.name || 'Photo'}
+                                  loading="lazy"
+                                  className="message-image"
+                                  onLoad={() => {
+                                    if (isNearBottomRef.current) {
+                                      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+                                    }
+                                  }}
+                                />
+                              </div>
+                              {message.text?.trim() && (
+                                <p className="message-text message-image-caption">
+                                  {renderMessageText(message.text, highlightChunk)}
+                                </p>
+                              )}
+                            </>
+                          ) : message.attachment?.kind === 'file' ? (() => {
+                            const { label, color } = getFileLabel(message.attachment.name);
+                            return (
+                              <>
+                                <a
+                                  href={message.attachment.url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  download={message.attachment.name || true}
+                                  className="message-file-card"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <span
+                                    className="message-file-badge"
+                                    style={{ backgroundColor: color }}
+                                  >
+                                    {label}
+                                  </span>
+                                  <div className="message-file-info">
+                                    <span className="message-file-name">
+                                      {message.attachment.name}
+                                    </span>
+                                    <span className="message-file-meta">
+                                      {formatFileSize(message.attachment.size)} · {label}
+                                    </span>
+                                  </div>
+                                  <Download
+                                    size={16}
+                                    strokeWidth={1.75}
+                                    className="message-file-download"
+                                  />
+                                </a>
+                                {message.text?.trim() && (
+                                  <p className="message-text message-file-caption">
+                                    {renderMessageText(message.text, highlightChunk)}
+                                  </p>
+                                )}
+                              </>
+                            );
+                          })() : (
+                            <p className="message-text">
+                              {renderMessageText(message.text, highlightChunk)}
+                            </p>
                           )}
                         </div>
 
-                        {!message.isDeleted && (
+                        {!message.isDeleted && !isTempPending && (
                           <div
                             className={`message-toolbar ${isReactionOpen ? 'is-open' : ''}`}
                             onClick={(e) => e.stopPropagation()}
@@ -845,6 +1395,22 @@ function ChatWindow({
                               <Reply size={15} strokeWidth={1.75} />
                             </button>
 
+                            {hasCopyableText && (
+                              <button
+                                type="button"
+                                className="toolbar-icon-btn"
+                                title={copiedMsgId === messageId ? 'Copied' : 'Copy'}
+                                aria-label={copiedMsgId === messageId ? 'Copied' : 'Copy'}
+                                onClick={() => handleToolbarCopy(messageId, message.text)}
+                              >
+                                {copiedMsgId === messageId ? (
+                                  <Check size={15} strokeWidth={1.75} />
+                                ) : (
+                                  <Copy size={15} strokeWidth={1.75} />
+                                )}
+                              </button>
+                            )}
+
                             {canEdit && (
                               <button
                                 type="button"
@@ -864,6 +1430,22 @@ function ChatWindow({
                                 }}
                               >
                                 <Pencil size={15} strokeWidth={1.75} />
+                              </button>
+                            )}
+
+                            {selectedConversation.isGroup && isMe && (
+                              <button
+                                type="button"
+                                className="toolbar-icon-btn"
+                                title="Message info"
+                                aria-label="Message info"
+                                onClick={() => {
+                                  setMessageInfoTarget(message);
+                                  setActiveToolbarId(null);
+                                  setOpenReactionId(null);
+                                }}
+                              >
+                                <Info size={15} strokeWidth={1.75} />
                               </button>
                             )}
 
@@ -897,6 +1479,31 @@ function ChatWindow({
                         )}
                       </div>
 
+                      {isFailed && (
+                        <div className="message-failed-bar">
+                          <span className="failed-status-text">
+                            <AlertCircle size={13} strokeWidth={1.75} />
+                            <span>
+                              {message.errorText ? `Not sent: ${message.errorText}` : 'Not sent'}
+                            </span>
+                          </span>
+                          <button
+                            type="button"
+                            className="failed-retry-btn"
+                            onClick={() => onRetryMessage?.(message)}
+                          >
+                            Retry
+                          </button>
+                          <button
+                            type="button"
+                            className="failed-delete-btn"
+                            onClick={() => onDeleteTempMessage?.(message.tempId)}
+                          >
+                            Delete
+                          </button>
+                        </div>
+                      )}
+
                       {!message.isDeleted && reactionEntries.length > 0 && (
                         <div className="message-reactions-row">
                           {reactionEntries.map(([emoji, info]) => (
@@ -915,23 +1522,34 @@ function ChatWindow({
                         </div>
                       )}
 
-                      {isLastInGroup && (
+                      {(isGroupOther ? isLastInRun : isLastInGroup) && (
                         <span className="message-timestamp">
                           {formatMessageTime(message.createdAt)}
                           {!message.isDeleted && message.edited && (
                             <span className="message-edited-tag">edited</span>
                           )}
-                          {isMe && !message.isDeleted && (
-                            <span
-                              className={`delivery-tick ${isDeliveredToAll ? 'delivered-all' : ''}`}
-                              aria-label={isDeliveredToAll ? 'Delivered' : 'Sent'}
-                            >
-                              {isDeliveredToAll ? (
-                                <CheckCheck size={14} strokeWidth={1.75} />
-                              ) : (
-                                <Check size={14} strokeWidth={1.75} />
-                              )}
-                            </span>
+                          {isMe && !message.isDeleted && !isFailed && (
+                            isSending ? (
+                              <span
+                                className="delivery-tick"
+                                aria-label="Sending"
+                                title="Sending"
+                              >
+                                <Clock size={12} strokeWidth={1.75} />
+                              </span>
+                            ) : (
+                              <span
+                                className={`delivery-tick ${isReadByAll ? 'read-all' : isDeliveredToAll ? 'delivered-all' : ''}`}
+                                aria-label={isReadByAll ? 'Read' : isDeliveredToAll ? 'Delivered' : 'Sent'}
+                                title={isReadByAll ? 'Read' : isDeliveredToAll ? 'Delivered' : 'Sent'}
+                              >
+                                {isReadByAll || isDeliveredToAll ? (
+                                  <CheckCheck size={14} strokeWidth={1.75} />
+                                ) : (
+                                  <Check size={14} strokeWidth={1.75} />
+                                )}
+                              </span>
+                            )
                           )}
                         </span>
                       )}
@@ -941,25 +1559,45 @@ function ChatWindow({
               })}
 
               {/* Live animated typing bubble */}
-              {typingUser && (
-                <div className="message-wrapper message-received msg-group-single typing-indicator-row">
-                  {selectedConversation.isGroup && (
-                    <span
-                      className={`message-sender-name ${getSenderToneClass(typingUser)}`}
-                    >
-                      {typingUser}
-                    </span>
-                  )}
+              {typingUser && (() => {
+                const typingMember = selectedConversation.isGroup
+                  ? (selectedConversation.members || []).find(
+                      (m) => m?.name === typingUser
+                    )
+                  : null;
+                const typingColor = getSenderColor(
+                  (typingMember?._id || typingUser)?.toString()
+                );
+                return (
                   <div
-                    className="message-bubble typing-bubble"
-                    aria-label={`${typingUser} is typing`}
+                    className={`message-wrapper message-received ${selectedConversation.isGroup ? 'has-group-avatar group-run-single' : 'msg-group-single'} typing-indicator-row`}
                   >
-                    <span className="typing-dot" />
-                    <span className="typing-dot" />
-                    <span className="typing-dot" />
+                    {selectedConversation.isGroup && (
+                      <span
+                        className="message-sender-name"
+                        style={{ color: typingColor }}
+                      >
+                        {typingUser}
+                      </span>
+                    )}
+                    <div className="message-bubble-row">
+                      {selectedConversation.isGroup && (
+                        <div className="message-avatar-col">
+                          <span className="message-avatar-spacer" aria-hidden="true" />
+                        </div>
+                      )}
+                      <div
+                        className="message-bubble typing-bubble"
+                        aria-label={`${typingUser} is typing`}
+                      >
+                        <span className="typing-dot" />
+                        <span className="typing-dot" />
+                        <span className="typing-dot" />
+                      </div>
+                    </div>
                   </div>
-                </div>
-              )}
+                );
+              })()}
 
               <div ref={messagesEndRef} />
             </div>
@@ -996,8 +1634,22 @@ function ChatWindow({
         )}
       </div>
 
-      {/* Floating Glassmorphic Composer */}
-      <footer className="chatwindow-input-bar">
+      {/* Blocked Bar or Floating Composer */}
+      {isOtherBlocked ? (
+        <div className="chatwindow-blocked-bar">
+          <span className="chatwindow-blocked-text">
+            You blocked {otherUser?.name || 'this user'}.
+          </span>
+          <button
+            type="button"
+            className="chatwindow-unblock-btn"
+            onClick={() => onUnblock?.(otherUser._id)}
+          >
+            Unblock
+          </button>
+        </div>
+      ) : (
+        <footer className="chatwindow-input-bar">
         <div className="composer-shell">
           {(editingMessage || replyingTo) && (
             <div className="reply-edit-bar">
@@ -1015,9 +1667,18 @@ function ChatWindow({
                     ? editingMessage.text
                     : replyingTo.isDeleted
                       ? 'This message was deleted'
-                      : replyingTo.text}
+                      : getAttachmentPreview(replyingTo)}
                 </span>
               </div>
+              {!editingMessage &&
+                !replyingTo.isDeleted &&
+                replyingTo.attachment?.kind === 'image' && (
+                  <img
+                    src={replyingTo.attachment.url}
+                    alt=""
+                    className="reply-bar-thumb"
+                  />
+                )}
               <button
                 type="button"
                 className="reply-edit-cancel-btn"
@@ -1039,37 +1700,104 @@ function ChatWindow({
 
           <form className="message-input-form" onSubmit={handleSubmit}>
             <div className="message-input-wrapper">
-              {emojiPickerOpen && (
-                <div
-                  className="emoji-picker-popup"
-                  onClick={(e) => e.stopPropagation()}
-                >
-                  <div className="emoji-picker-grid">
-                    {emojiList.map((emoji) => (
-                      <button
-                        key={emoji}
-                        type="button"
-                        className="emoji-picker-item"
-                        onClick={() => {
-                          setInputText((prev) => prev + emoji);
-                          requestAnimationFrame(() => {
-                            resizeComposer();
-                            inputRef.current?.focus();
-                          });
-                        }}
-                      >
-                        {emoji}
-                      </button>
-                    ))}
+              {emojiPickerOpen && (() => {
+                const emojiQuery = emojiSearch.trim().toLowerCase();
+                const filteredCategoryEmojis = emojiQuery
+                  ? EMOJI_CATEGORIES.flatMap((cat) =>
+                      cat.items
+                        .filter((item) => item.keywords.includes(emojiQuery))
+                        .map((item) => item.emoji)
+                    )
+                  : activeEmojiCategory === 'recent'
+                    ? recentEmojis
+                    : EMOJI_CATEGORIES.find((c) => c.id === activeEmojiCategory)?.items.map(
+                        (item) => item.emoji
+                      ) || [];
+
+                const categoryTabs = [
+                  ...(recentEmojis.length > 0
+                    ? [{ id: 'recent', label: 'Recent', Icon: Clock }]
+                    : []),
+                  { id: 'smileys', label: 'Smileys', Icon: Smile },
+                  { id: 'gestures', label: 'Gestures', Icon: Hand },
+                  { id: 'hearts', label: 'Hearts', Icon: Heart },
+                  { id: 'fun', label: 'Fun', Icon: Coffee },
+                ];
+
+                return (
+                  <div
+                    className="emoji-picker-popup"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <div className="emoji-picker-search-wrap">
+                      <Search size={13} strokeWidth={1.75} className="emoji-search-icon" />
+                      <input
+                        type="text"
+                        className="emoji-picker-search"
+                        placeholder="Search emoji..."
+                        value={emojiSearch}
+                        onChange={(e) => setEmojiSearch(e.target.value)}
+                      />
+                    </div>
+
+                    {!emojiQuery && (
+                      <div className="emoji-category-tabs" role="tablist" aria-label="Emoji categories">
+                        {categoryTabs.map(({ id, label, Icon }) => (
+                          <button
+                            key={id}
+                            type="button"
+                            role="tab"
+                            aria-selected={activeEmojiCategory === id}
+                            className={`emoji-category-tab ${activeEmojiCategory === id ? 'is-active' : ''}`}
+                            onClick={() => setActiveEmojiCategory(id)}
+                            title={label}
+                            aria-label={label}
+                          >
+                            <Icon size={14} strokeWidth={1.75} />
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="emoji-picker-grid">
+                      {filteredCategoryEmojis.length === 0 ? (
+                        <div className="emoji-picker-empty">No emojis found</div>
+                      ) : (
+                        filteredCategoryEmojis.map((emoji) => (
+                          <button
+                            key={emoji}
+                            type="button"
+                            className="emoji-picker-item"
+                            onClick={() => {
+                              recordRecentEmoji(emoji);
+                              setInputText((prev) => {
+                                const next = prev + emoji;
+                                if (!editingMessage && selectedConversation?._id) {
+                                  setDraft(selectedConversation._id, next);
+                                }
+                                return next;
+                              });
+                              requestAnimationFrame(() => {
+                                resizeComposer();
+                                inputRef.current?.focus();
+                              });
+                            }}
+                          >
+                            {emoji}
+                          </button>
+                        ))
+                      )}
+                    </div>
                   </div>
-                </div>
-              )}
+                );
+              })()}
 
               <button
                 type="button"
                 className={`emoji-picker-btn ${emojiPickerOpen ? 'is-active' : ''}`}
                 onClick={(e) => {
                   e.stopPropagation();
+                  setAttachMenuOpen(false);
                   setEmojiPickerOpen((prev) => !prev);
                 }}
                 title="Emoji"
@@ -1078,14 +1806,84 @@ function ChatWindow({
                 <Smile size={19} strokeWidth={1.75} />
               </button>
 
+              <button
+                type="button"
+                className={`attach-picker-btn ${attachMenuOpen ? 'is-active' : ''}`}
+                disabled={Boolean(editingMessage)}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setEmojiPickerOpen(false);
+                  setAttachMenuOpen((prev) => !prev);
+                }}
+                title="Attach photo or document"
+                aria-label="Attach file"
+              >
+                <Paperclip size={18} strokeWidth={1.75} />
+              </button>
+
+              {attachMenuOpen && (
+                <div
+                  className="attach-menu-popup"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <button
+                    type="button"
+                    className="attach-menu-item"
+                    onClick={() => {
+                      setAttachMenuOpen(false);
+                      photoInputRef.current?.click();
+                    }}
+                  >
+                    <ImageIcon size={15} strokeWidth={1.75} />
+                    <span>Photo</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="attach-menu-item"
+                    onClick={() => {
+                      setAttachMenuOpen(false);
+                      docInputRef.current?.click();
+                    }}
+                  >
+                    <FileText size={15} strokeWidth={1.75} />
+                    <span>Document</span>
+                  </button>
+                </div>
+              )}
+
+              <input
+                ref={photoInputRef}
+                type="file"
+                accept="image/jpeg,image/png,image/webp,image/gif"
+                hidden
+                onChange={(e) => {
+                  const chosen = e.target.files?.[0];
+                  e.target.value = '';
+                  handleChosenFile(chosen);
+                }}
+              />
+              <input
+                ref={docInputRef}
+                type="file"
+                accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv,.zip"
+                hidden
+                onChange={(e) => {
+                  const chosen = e.target.files?.[0];
+                  e.target.value = '';
+                  handleChosenFile(chosen);
+                }}
+              />
+
               <textarea
                 ref={inputRef}
                 rows={1}
+                maxLength={4000}
                 className="message-text-input"
                 placeholder="Type a message..."
                 value={inputText}
                 onChange={handleInputChange}
                 onKeyDown={handleComposerKeyDown}
+                onPaste={handleComposerPaste}
               />
 
               <button
@@ -1100,6 +1898,7 @@ function ChatWindow({
           </form>
         </div>
       </footer>
+      )}
 
       {/* Delete Chat Confirmation Modal */}
       <ConfirmModal
@@ -1125,6 +1924,232 @@ function ChatWindow({
         onCancel={() => setDeleteMessageId(null)}
         onConfirm={confirmDeleteMessage}
       />
+
+      {/* Right-Click Message Context Menu */}
+      {contextMenu && (
+        <div
+          className="message-context-menu"
+          style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="context-reactions-bar">
+            {QUICK_REACTIONS.map((emoji) => (
+              <button
+                key={emoji}
+                type="button"
+                className="quick-reaction-btn"
+                onClick={() => handleReact(contextMenu.message._id, emoji)}
+              >
+                {emoji}
+              </button>
+            ))}
+          </div>
+
+          {Boolean(contextMenu.message.text && contextMenu.message.text.trim()) && (
+            <button
+              type="button"
+              className="context-menu-item"
+              onClick={() => handleCopyMessageText(contextMenu.message.text)}
+            >
+              <Copy size={14} strokeWidth={1.75} />
+              <span>Copy text</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            className="context-menu-item"
+            onClick={() => {
+              setReplyingTo(contextMenu.message);
+              setEditingMessage(null);
+              setContextMenu(null);
+              inputRef.current?.focus();
+            }}
+          >
+            <Reply size={14} strokeWidth={1.75} />
+            <span>Reply</span>
+          </button>
+
+          {selectedConversation.isGroup && contextMenu.isMe && (
+            <button
+              type="button"
+              className="context-menu-item"
+              onClick={() => {
+                setMessageInfoTarget(contextMenu.message);
+                setContextMenu(null);
+              }}
+            >
+              <Info size={14} strokeWidth={1.75} />
+              <span>Message info</span>
+            </button>
+          )}
+
+          {contextMenu.canEdit && (
+            <button
+              type="button"
+              className="context-menu-item"
+              onClick={() => {
+                setEditingMessage(contextMenu.message);
+                setReplyingTo(null);
+                setInputText(contextMenu.message.text || '');
+                setContextMenu(null);
+                requestAnimationFrame(() => {
+                  resizeComposer();
+                  inputRef.current?.focus();
+                });
+              }}
+            >
+              <Pencil size={14} strokeWidth={1.75} />
+              <span>Edit</span>
+            </button>
+          )}
+
+          {contextMenu.isMe && (
+            <button
+              type="button"
+              className="context-menu-item danger"
+              onClick={() => {
+                const id = contextMenu.message._id;
+                setContextMenu(null);
+                handleDeleteMessage(id);
+              }}
+            >
+              <Trash2 size={14} strokeWidth={1.75} />
+              <span>Delete</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Group Message Read & Delivery Info Modal */}
+      {messageInfoTarget && selectedConversation.isGroup && (() => {
+        const myIdStr = currentUser?._id?.toString();
+        const otherMembers = (selectedConversation.members || []).filter(
+          (m) => (m?._id || m)?.toString() !== myIdStr
+        );
+        const readSet = new Set(
+          (messageInfoTarget.readBy || []).map((id) => (id?._id || id)?.toString())
+        );
+        const deliveredSet = new Set(
+          (messageInfoTarget.deliveredTo || []).map((id) => (id?._id || id)?.toString())
+        );
+
+        const readMembers = otherMembers.filter((m) =>
+          readSet.has((m?._id || m)?.toString())
+        );
+        const deliveredOnlyMembers = otherMembers.filter((m) => {
+          const id = (m?._id || m)?.toString();
+          return !readSet.has(id) && deliveredSet.has(id);
+        });
+        const pendingCount = Math.max(
+          otherMembers.length - readMembers.length - deliveredOnlyMembers.length,
+          0
+        );
+
+        return (
+          <div className="modal-backdrop" onClick={() => setMessageInfoTarget(null)}>
+            <div
+              className="modal-card modal-card-sm"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Message Info"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="modal-header">
+                <h3 className="modal-title">Message Info</h3>
+                <button
+                  type="button"
+                  className="modal-close-btn"
+                  onClick={() => setMessageInfoTarget(null)}
+                  aria-label="Close dialog"
+                >
+                  <X size={18} strokeWidth={1.75} />
+                </button>
+              </div>
+
+              <div className="modal-body msg-info-body">
+                <div className="msg-info-preview">
+                  <p className="msg-info-preview-text">{messageInfoTarget.text}</p>
+                  <span className="msg-info-preview-time">
+                    {formatMessageTime(messageInfoTarget.createdAt)}
+                  </span>
+                </div>
+
+                <div className="msg-info-section">
+                  <div className="msg-info-section-title">
+                    <CheckCheck size={14} strokeWidth={1.75} className="msg-info-read-icon" />
+                    <span>Read by ({readMembers.length})</span>
+                  </div>
+                  {readMembers.length === 0 ? (
+                    <p className="msg-info-empty">No one has read this yet</p>
+                  ) : (
+                    readMembers.map((m) => {
+                      const mid = (m?._id || m)?.toString();
+                      return (
+                        <div key={mid} className="msg-info-member">
+                          <Avatar name={m.name} src={m.avatar} seed={mid || m.name} size={30} />
+                          <span className="msg-info-member-name">{m.name || 'Member'}</span>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+
+                <div className="msg-info-section">
+                  <div className="msg-info-section-title">
+                    <CheckCheck size={14} strokeWidth={1.75} className="msg-info-delivered-icon" />
+                    <span>Delivered to ({deliveredOnlyMembers.length})</span>
+                  </div>
+                  {deliveredOnlyMembers.length === 0 ? (
+                    <p className="msg-info-empty">
+                      {pendingCount === 0
+                        ? 'All members have already read this'
+                        : 'No pending deliveries read yet'}
+                    </p>
+                  ) : (
+                    deliveredOnlyMembers.map((m) => {
+                      const mid = (m?._id || m)?.toString();
+                      return (
+                        <div key={mid} className="msg-info-member">
+                          <Avatar name={m.name} src={m.avatar} seed={mid || m.name} size={30} />
+                          <span className="msg-info-member-name">{m.name || 'Member'}</span>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+
+                {pendingCount > 0 && (
+                  <p className="msg-info-pending-note">
+                    Waiting delivery to {pendingCount}{' '}
+                    {pendingCount === 1 ? 'member' : 'members'}
+                  </p>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Attachment Preview & Upload Modal */}
+      {pendingFile && (
+        <AttachmentPreviewModal
+          file={pendingFile}
+          onSend={handleSendAttachment}
+          onClose={() => setPendingFile(null)}
+          onNotify={onNotify}
+        />
+      )}
+
+      {/* Fullscreen Image Lightbox */}
+      {lightboxIndex !== null && (
+        <ImageLightbox
+          images={chatImages}
+          initialIndex={lightboxIndex}
+          currentUserId={currentUser?._id}
+          onClose={() => setLightboxIndex(null)}
+        />
+      )}
     </main>
   );
 }

@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { Eye, EyeOff } from 'lucide-react';
 import api from '../api/api';
+import useServerStatus from '../hooks/useServerStatus';
 import './Register.css';
 
 /**
@@ -10,6 +11,7 @@ import './Register.css';
  */
 function Register() {
   const navigate = useNavigate();
+  const serverStatus = useServerStatus();
 
   // --- Form State ---
   const [name, setName] = useState('');
@@ -28,6 +30,14 @@ function Register() {
 
   // Loading state during API request
   const [loading, setLoading] = useState(false);
+  const [slowRequest, setSlowRequest] = useState(false);
+  const slowTimerRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (slowTimerRef.current) clearTimeout(slowTimerRef.current);
+    };
+  }, []);
 
   // --- Validation Logic ---
   const validateForm = () => {
@@ -83,6 +93,11 @@ function Register() {
     }
 
     setLoading(true);
+    setSlowRequest(false);
+    if (slowTimerRef.current) clearTimeout(slowTimerRef.current);
+    slowTimerRef.current = setTimeout(() => {
+      setSlowRequest(true);
+    }, 3000);
 
     try {
       // Send registration request to backend
@@ -105,7 +120,9 @@ function Register() {
         error.response?.data?.message || 'Registration failed. Please try again.';
       setServerError(errorMessage);
     } finally {
+      if (slowTimerRef.current) clearTimeout(slowTimerRef.current);
       setLoading(false);
+      setSlowRequest(false);
     }
   };
 
@@ -121,6 +138,20 @@ function Register() {
           <h1 className="register-heading">Create your account</h1>
           <p className="register-subheading">Start chatting with friends today</p>
         </div>
+
+        {/* Cold-start server status notice */}
+        {(serverStatus === 'waking' || serverStatus === 'down') && (
+          <div className="server-status-notice" role="status">
+            {serverStatus === 'waking' && (
+              <span className="server-status-spinner" aria-hidden="true" />
+            )}
+            <span>
+              {serverStatus === 'waking'
+                ? 'Waking up the server, this can take up to a minute...'
+                : 'Server is not responding. Please try again in a moment.'}
+            </span>
+          </div>
+        )}
 
         {/* Registration form */}
         <form className="register-form" onSubmit={handleSubmit} noValidate>
@@ -239,7 +270,11 @@ function Register() {
             className="register-submit-btn"
             disabled={loading}
           >
-            {loading ? 'Registering...' : 'Register'}
+            {loading
+              ? slowRequest
+                ? 'Waking up the server...'
+                : 'Registering...'
+              : 'Register'}
           </button>
         </form>
 

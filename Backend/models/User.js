@@ -43,6 +43,21 @@ const userSchema = new mongoose.Schema(
       default: '',
     },
 
+    // Short user bio shown on profile
+    about: {
+      type: String,
+      default: 'Hey there! I am using Chat App',
+      maxlength: 140,
+    },
+
+    // Users blocked by this account in 1-to-1 chats
+    blockedUsers: [
+      {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'User',
+      },
+    ],
+
     // Last time user went offline
     lastSeen: {
       type: Date,

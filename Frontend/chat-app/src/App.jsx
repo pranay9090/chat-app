@@ -3,14 +3,11 @@ import Login from './pages/Login';
 import Register from './pages/Register';
 import Home from './pages/Home';
 import ProtectedRoute from './components/ProtectedRoute';
+import { hasValidToken } from './utils/authHelpers';
 
-/**
- * PublicRoute Component
- * Redirects already authenticated users away from Login/Register to /home.
- */
+// Redirect already authenticated users away from Login/Register to /home
 function PublicRoute({ children }) {
-  const token = localStorage.getItem('token');
-  if (token) {
+  if (hasValidToken()) {
     return <Navigate to="/home" replace />;
   }
   return children;

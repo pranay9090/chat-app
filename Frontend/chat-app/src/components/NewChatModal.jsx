@@ -1,43 +1,16 @@
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
 import { X, Search } from 'lucide-react';
 import api from '../api/api';
+import { useUserSearch } from '../hooks/useUserSearch';
 import Avatar from './Avatar';
 import './NewChatModal.css';
 
 // Searchable modal listing users to start a 1-to-1 chat
 function NewChatModal({ isOpen, onClose, onSelectConversation, onNotify }) {
   const [searchTerm, setSearchTerm] = useState('');
-  const [users, setUsers] = useState([]);
-  const [loading, setLoading] = useState(false);
   const [creatingChat, setCreatingChat] = useState(false);
 
-  // Fetch users with 300ms debounce
-  useEffect(() => {
-    if (!isOpen) return;
-
-    const debounceTimer = setTimeout(async () => {
-      setLoading(true);
-      try {
-        const trimmed = searchTerm.trim();
-        const response = await api.get('/users', {
-          params: trimmed ? { search: trimmed } : {},
-        });
-
-        const list = Array.isArray(response.data)
-          ? response.data
-          : response.data?.users || [];
-
-        setUsers(list);
-      } catch (error) {
-        onNotify?.(error.response?.data?.message || 'Failed to load users');
-        setUsers([]);
-      } finally {
-        setLoading(false);
-      }
-    }, 300);
-
-    return () => clearTimeout(debounceTimer);
-  }, [searchTerm, isOpen, onNotify]);
+  const { users, loading } = useUserSearch(isOpen, searchTerm, { onError: onNotify });
 
   // Create or open 1-to-1 conversation for clicked user
   const handleUserClick = async (user) => {
@@ -94,7 +67,17 @@ function NewChatModal({ isOpen, onClose, onSelectConversation, onNotify }) {
 
         <div className="new-chat-user-list">
           {loading ? (
-            <div className="new-chat-status">Loading users...</div>
+            <div className="modal-skeleton-list" aria-label="Loading users">
+              {[0, 1, 2, 3].map((idx) => (
+                <div key={idx} className="modal-skeleton-row">
+                  <span className="modal-skeleton-avatar skeleton-shimmer" />
+                  <div className="modal-skeleton-lines">
+                    <span className="modal-skeleton-line modal-skeleton-line-lg skeleton-shimmer" />
+                    <span className="modal-skeleton-line modal-skeleton-line-sm skeleton-shimmer" />
+                  </div>
+                </div>
+              ))}
+            </div>
           ) : users.length === 0 ? (
             <div className="new-chat-status">No users found</div>
           ) : (

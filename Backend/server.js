@@ -4,23 +4,33 @@
 // ============================================================================
 
 import 'dotenv/config';
+import fs from 'fs';
 import http from 'http';
+import path from 'path';
+import { fileURLToPath } from 'url';
 import express from 'express';
 import cors from 'cors';
+import helmet from 'helmet';
 import { Server } from 'socket.io';
 import connectDB from './config/db.js';
 import authRoutes from './routes/authRoutes.js';
 import userRoutes from './routes/userRoutes.js';
 import conversationRoutes from './routes/conversationRoutes.js';
 import messageRoutes from './routes/messageRoutes.js';
+import uploadRoutes from './routes/uploadRoutes.js';
 import initSocket from './socket/socketHandler.js';
-import path from "path";
-import { fileURLToPath } from "url";
+
 // Connect to MongoDB database
 connectDB();
 
+// Resolve allowed frontend origins from env or local Vite dev ports
+const allowedOrigins = process.env.CLIENT_URL
+  ? process.env.CLIENT_URL.split(',').map((origin) => origin.trim()).filter(Boolean)
+  : ['http://localhost:5173', 'http://localhost:5174'];
+
 // Initialize Express application
 const app = express();
+app.set('trust proxy', 1);
 
 // Wrap Express app in a Node HTTP server
 const server = http.createServer(app);
@@ -28,7 +38,7 @@ const server = http.createServer(app);
 // Create Socket.io server with CORS configuration
 const io = new Server(server, {
   cors: {
-    origin: ['http://localhost:5173', 'http://localhost:5174'],
+    origin: allowedOrigins,
     credentials: true,
   },
 });
@@ -39,10 +49,11 @@ app.set('io', io);
 // Initialize Socket.io events and logic
 initSocket(io);
 
-// Configure CORS for Express REST routes
+// Security headers and CORS for Express REST routes
+app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
 app.use(
   cors({
-    origin: ['http://localhost:5173', 'http://localhost:5174'],
+    origin: allowedOrigins,
     credentials: true,
   })
 );
@@ -50,27 +61,33 @@ app.use(
 // Middleware to parse incoming JSON request bodies
 app.use(express.json({ limit: '200kb' }));
 
-
-
-
+// Health check endpoint (keeps wake-up check unauthenticated)
+app.get('/api/health', (req, res) => res.json({ status: 'ok', time: new Date() }));
 
 // Mount REST API routes
 app.use('/api/auth', authRoutes);
 app.use('/api/users', userRoutes);
 app.use('/api/conversations', conversationRoutes);
 app.use('/api/messages', messageRoutes);
+app.use('/api/upload', uploadRoutes);
 
-// Read port from environment variables or fallback to 5000
-const PORT = process.env.PORT || 5000;
+// Return JSON 404 for unknown API endpoints instead of SPA HTML
+app.use('/api', (req, res) => {
+  res.status(404).json({ message: 'API route not found' });
+});
 
-
+// Serve built frontend bundle when present
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const dist = path.join(__dirname, "../Frontend/chat-app/dist");
+const dist = path.join(__dirname, '../Frontend/chat-app/dist');
+const indexHtml = path.join(dist, 'index.html');
 
-app.use(express.static(dist));
-app.get("/{*any}", (req, res) => res.sendFile(path.join(dist, "index.html")));
+if (fs.existsSync(indexHtml)) {
+  app.use(express.static(dist));
+  app.get('/{*any}', (req, res) => res.sendFile(indexHtml));
+}
 
-// Start the HTTP server (with Socket.io attached)
+
+const PORT = process.env.PORT || 5000;
 server.listen(PORT, () => {
   console.log(`Server running on port ${PORT}`);
 });

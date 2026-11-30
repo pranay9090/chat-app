@@ -11,6 +11,10 @@ import AddMembersModal from '../components/AddMembersModal';
 import MyProfileModal from '../components/MyProfileModal';
 import UserProfileModal from '../components/UserProfileModal';
 import Toast from '../components/Toast';
+import ConnectionBanner from '../components/ConnectionBanner';
+import { clearDrafts } from '../utils/draftStore';
+import { getStoredTheme, applyTheme } from '../utils/themeHelpers';
+import { getAttachmentPreview } from '../utils/fileHelpers';
 import notificationSound from '../assets/text_message.mp3';
 import './Home.css';
 
@@ -35,10 +39,18 @@ function Home() {
 
   // state: conversations list and active conversation
   const [conversations, setConversations] = useState([]);
+  const [conversationsLoading, setConversationsLoading] = useState(true);
   const [selectedConversation, setSelectedConversation] = useState(null);
+  const selectedConversationRef = useRef(selectedConversation);
+  const socketRef = useRef(null);
+
+  useEffect(() => {
+    selectedConversationRef.current = selectedConversation;
+  }, [selectedConversation]);
 
   // state: messages in active conversation and pagination
   const [messages, setMessages] = useState([]);
+  const [loadedConversationId, setLoadedConversationId] = useState(null);
   const [hasMore, setHasMore] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [highlightedMsgId, setHighlightedMsgId] = useState(null);
@@ -64,9 +76,47 @@ function Home() {
   const [addMembersOpen, setAddMembersOpen] = useState(false);
   const [myProfileOpen, setMyProfileOpen] = useState(false);
   const [profileUserId, setProfileUserId] = useState(null);
+  const [blockedIds, setBlockedIds] = useState([]);
+  const [socket, setSocket] = useState(null);
   const [socketStatus, setSocketStatus] = useState('connecting');
+  const [connectionStatus, setConnectionStatus] = useState('connecting');
+  const hasConnectedRef = useRef(false);
+  const restoredTimerRef = useRef(null);
+  const [theme, setTheme] = useState(() => getStoredTheme());
   const [toast, setToast] = useState(null);
   const toastTimerRef = useRef(null);
+
+  // Apply and persist theme preference
+  const handleChangeTheme = useCallback((nextTheme) => {
+    applyTheme(nextTheme);
+    setTheme(nextTheme);
+  }, []);
+
+  // Re-apply system theme automatically when OS preference changes
+  useEffect(() => {
+    if (theme !== 'system' || !window.matchMedia) return;
+    const media = window.matchMedia('(prefers-color-scheme: light)');
+    const handleMediaChange = () => applyTheme('system');
+    media.addEventListener('change', handleMediaChange);
+    return () => media.removeEventListener('change', handleMediaChange);
+  }, [theme]);
+
+  // Global keyboard shortcuts: Ctrl+K for sidebar search, Ctrl+F for in-chat search
+  useEffect(() => {
+    const handleShortcut = (e) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      const key = e.key.toLowerCase();
+      if (key === 'k') {
+        e.preventDefault();
+        window.dispatchEvent(new CustomEvent('focus-sidebar-search'));
+      } else if (key === 'f' && selectedConversationRef.current?._id) {
+        e.preventDefault();
+        window.dispatchEvent(new CustomEvent('open-chat-search'));
+      }
+    };
+    document.addEventListener('keydown', handleShortcut);
+    return () => document.removeEventListener('keydown', handleShortcut);
+  }, []);
 
   // show auto-dismissing toast banner
   const showToast = useCallback((message, type = 'error') => {
@@ -129,18 +179,10 @@ function Home() {
     };
   }, []);
 
-  // mutable refs for active conversation and socket instance
-  const selectedConversationRef = useRef(selectedConversation);
-  const socketRef = useRef(null);
-
-  useEffect(() => {
-    selectedConversationRef.current = selectedConversation;
-  }, [selectedConversation]);
-
-  // update document title with total unread count
+  // update document title with unread count from unmuted chats only
   useEffect(() => {
     const totalUnread = conversations.reduce(
-      (sum, convo) => sum + (convo.unreadCount || 0),
+      (sum, convo) => sum + (convo.isMuted ? 0 : convo.unreadCount || 0),
       0
     );
     document.title = totalUnread > 0 ? `(${totalUnread}) Chat App` : 'Chat App';
@@ -162,10 +204,21 @@ function Home() {
         setConversations(uniqueList);
       } catch (error) {
         console.error('Failed to load conversations:', error);
+      } finally {
+        setConversationsLoading(false);
       }
     };
 
     fetchConversations();
+
+    // Load blocked user ids on startup
+    api
+      .get('/users/blocked')
+      .then((res) => {
+        const list = Array.isArray(res.data) ? res.data : [];
+        setBlockedIds(list.map((u) => (u._id || u)?.toString()).filter(Boolean));
+      })
+      .catch(() => {});
   }, []);
 
   // connect socket and listen for real-time events
@@ -173,33 +226,137 @@ function Home() {
     const token = localStorage.getItem('token');
     if (!token) return;
 
-    const socket = connectSocket(token);
-    socketRef.current = socket;
+    const activeSocket = connectSocket(token);
+    socketRef.current = activeSocket;
 
-    if (socket.connected) {
-      Promise.resolve().then(() => setSocketStatus('online'));
-    }
+    // Sync conversations and open chat messages after a socket reconnect
+    const syncAfterReconnect = async () => {
+      try {
+        const convoRes = await api.get('/conversations');
+        const list = Array.isArray(convoRes.data) ? convoRes.data : [];
+        const seen = new Set();
+        const uniqueList = list.filter((c) => {
+          const id = (c._id || c.id)?.toString();
+          if (!id || seen.has(id)) return false;
+          seen.add(id);
+          return true;
+        });
+        setConversations(uniqueList);
+
+        const blockedRes = await api.get('/users/blocked');
+        const blockedList = Array.isArray(blockedRes.data) ? blockedRes.data : [];
+        setBlockedIds(blockedList.map((u) => (u._id || u)?.toString()).filter(Boolean));
+
+        const activeId = selectedConversationRef.current?._id?.toString();
+        if (activeId) {
+          const matched = uniqueList.find((c) => (c._id || c.id)?.toString() === activeId);
+          if (matched) setSelectedConversation(matched);
+
+          const msgRes = await api.get(`/messages/${activeId}`);
+          if (selectedConversationRef.current?._id?.toString() !== activeId) return;
+          const fetched = Array.isArray(msgRes.data) ? msgRes.data : [];
+
+          setMessages((prev) => {
+            const fetchedClientIds = new Set(fetched.map((m) => m.clientId).filter(Boolean));
+            const byId = new Map();
+            prev.forEach((m) => {
+              if (m.tempId && fetchedClientIds.has(m.clientId)) return;
+              const id = (m._id || m.id)?.toString();
+              if (id) byId.set(id, m);
+            });
+            fetched.forEach((m) => {
+              const id = (m._id || m.id)?.toString();
+              if (!id) return;
+              const existing = byId.get(id);
+              byId.set(id, existing?.tempId ? { ...m, tempId: existing.tempId } : m);
+            });
+            return Array.from(byId.values()).sort(
+              (a, b) => new Date(a.createdAt) - new Date(b.createdAt)
+            );
+          });
+
+          activeSocket.emit('markAsRead', { conversationId: activeId });
+          setConversations((prev) =>
+            prev.map((c) =>
+              (c._id || c.id)?.toString() === activeId ? { ...c, unreadCount: 0 } : c
+            )
+          );
+          setSelectedConversation((prev) =>
+            prev && (prev._id || prev.id)?.toString() === activeId
+              ? { ...prev, unreadCount: 0 }
+              : prev
+          );
+        }
+      } catch {
+        // Ignore reconnect sync errors
+      }
+    };
+
+    Promise.resolve().then(() => {
+      setSocket(activeSocket);
+      if (activeSocket.connected) {
+        hasConnectedRef.current = true;
+        setSocketStatus('online');
+        setConnectionStatus('connected');
+      }
+    });
 
     // socket connection lifecycle status
-    socket.on('connect', () => {
+    activeSocket.on('connect', () => {
       setSocketStatus('online');
+      if (hasConnectedRef.current) {
+        setConnectionStatus('restored');
+        if (restoredTimerRef.current) clearTimeout(restoredTimerRef.current);
+        restoredTimerRef.current = setTimeout(() => {
+          setConnectionStatus('connected');
+        }, 1500);
+        syncAfterReconnect();
+      } else {
+        hasConnectedRef.current = true;
+        setConnectionStatus('connected');
+      }
     });
 
-    socket.on('disconnect', () => {
+    activeSocket.on('disconnect', (reason) => {
       setSocketStatus('offline');
+      if (reason === 'io client disconnect') return;
+      if (restoredTimerRef.current) clearTimeout(restoredTimerRef.current);
+      setConnectionStatus('reconnecting');
     });
 
-    socket.on('connect_error', () => {
+    activeSocket.on('connect_error', (error) => {
+      if (error?.message === 'Invalid token') {
+        disconnectSocket();
+        localStorage.removeItem('token');
+        localStorage.removeItem('user');
+        navigate('/login');
+        return;
+      }
       setSocketStatus('offline');
+      if (hasConnectedRef.current) {
+        setConnectionStatus('reconnecting');
+      }
     });
+
+    // Wake socket when browser regains network or returns to foreground
+    const handleOnline = () => {
+      if (!activeSocket.connected) activeSocket.connect();
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && !activeSocket.connected) {
+        activeSocket.connect();
+      }
+    };
+    window.addEventListener('online', handleOnline);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     // online users update
-    socket.on('onlineUsers', (userIds) => {
+    activeSocket.on('onlineUsers', (userIds) => {
       setOnlineUserIds(userIds);
     });
 
     // new conversation event (e.g. newly created groups)
-    socket.on('newConversation', (newConversation) => {
+    activeSocket.on('newConversation', (newConversation) => {
       setConversations((prevConversations) => {
         const alreadyExists = prevConversations.some(
           (c) => c._id === newConversation._id
@@ -216,7 +373,7 @@ function Home() {
     });
 
     // incoming live messages (1-to-1 and groups)
-    socket.on('newMessage', (incomingMessage, ack) => {
+    activeSocket.on('newMessage', (incomingMessage, ack) => {
       // acknowledge delivery to server
       if (typeof ack === 'function') {
         ack({ received: true });
@@ -273,7 +430,7 @@ function Home() {
         });
 
         // mark as read via socket
-        socket.emit('markAsRead', { conversationId: incomingMessage.conversationId });
+        activeSocket.emit('markAsRead', { conversationId: incomingMessage.conversationId });
       }
 
       // update sidebar conversation list and unread count
@@ -309,7 +466,7 @@ function Home() {
       });
 
       // sender check: do not play sound or show notification for messages I sent myself or muted chats
-      const myId = currentUser?._id;
+      const myId = currentUserRef.current?._id;
       const senderId = (incomingMessage.sender?._id || incomingMessage.sender)?.toString();
       const isMyMessage = Boolean(myId && senderId === myId.toString());
       const targetConvo = conversationsRef.current.find(
@@ -329,14 +486,27 @@ function Home() {
           const senderName = incomingMessage.sender?.name || 'Someone';
           const isGroup = targetConvo?.isGroup;
           const title = isGroup ? targetConvo.name || 'Group' : senderName;
-          const body = isGroup ? `${senderName}: ${incomingMessage.text}` : incomingMessage.text;
-          new Notification(title, { body });
+          const messagePreview = getAttachmentPreview(incomingMessage) || 'Sent a message';
+          const body = isGroup ? `${senderName}: ${messagePreview}` : messagePreview;
+          const notification = new Notification(title, { body });
+          notification.onclick = () => {
+            window.focus();
+            if (targetConvo) {
+              const targetId = targetConvo._id;
+              setSelectedConversation({ ...targetConvo, unreadCount: 0 });
+              setConversations((prev) =>
+                prev.map((c) => (c._id === targetId ? { ...c, unreadCount: 0 } : c))
+              );
+              activeSocket.emit('markAsRead', { conversationId: targetId });
+            }
+            notification.close();
+          };
         }
       }
     });
 
     // typing indicator from others
-    socket.on('typing', ({ conversationId, name }) => {
+    activeSocket.on('typing', ({ conversationId, name }) => {
       setTypingInfo({ conversationId, name });
 
       // restart 3 second timer that clears typing indicator
@@ -347,13 +517,13 @@ function Home() {
     });
 
     // stop typing from others
-    socket.on('stopTyping', () => {
+    activeSocket.on('stopTyping', () => {
       if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
       setTypingInfo(null);
     });
 
     // message delivery confirmation
-    socket.on('messageDelivered', ({ messageId, conversationId, userId }) => {
+    activeSocket.on('messageDelivered', ({ messageId, userId }) => {
       setMessages((prevMessages) =>
         prevMessages.map((msg) => {
           const currentId = msg._id || msg.id;
@@ -373,8 +543,30 @@ function Home() {
       );
     });
 
+    // message read confirmation
+    activeSocket.on('messagesRead', ({ conversationId, userId }) => {
+      if (!conversationId || !userId) return;
+      if (selectedConversationRef.current?._id?.toString() !== conversationId.toString()) {
+        return;
+      }
+      const readerId = userId.toString();
+      setMessages((prevMessages) =>
+        prevMessages.map((msg) => {
+          const existingRead = msg.readBy || [];
+          const alreadyIn = existingRead.some(
+            (id) => (id?._id || id)?.toString() === readerId
+          );
+          if (alreadyIn) return msg;
+          return {
+            ...msg,
+            readBy: [...existingRead, readerId],
+          };
+        })
+      );
+    });
+
     // update conversation on group rename, member changes, or admin promotion
-    socket.on('conversationUpdated', (updatedConvo) => {
+    activeSocket.on('conversationUpdated', (updatedConvo) => {
       const updatedId = (updatedConvo._id || updatedConvo.id)?.toString();
       setConversations((prev) =>
         prev.map((c) =>
@@ -402,25 +594,53 @@ function Home() {
     });
 
     // track user last seen timestamp when their last tab disconnects
-    socket.on('userLastSeen', ({ userId, lastSeen }) => {
+    activeSocket.on('userLastSeen', ({ userId, lastSeen }) => {
       if (!userId) return;
       setLastSeenMap((prev) => ({ ...prev, [userId.toString()]: lastSeen }));
     });
 
-    // update user name and avatar in conversations, active chat, and own profile
-    socket.on('userUpdated', ({ userId, name, avatar }) => {
+    // update user name and avatar in conversations, loaded messages, active chat, and own profile
+    activeSocket.on('userUpdated', ({ userId, name, avatar }) => {
       const targetId = userId?.toString();
       if (!targetId) return;
 
-      const updateMembers = (convo) => ({
-        ...convo,
-        members: (convo.members || []).map((m) =>
-          (m?._id || m)?.toString() === targetId ? { ...m, name, avatar } : m
-        ),
-      });
+      const updateConversationUsers = (convo) => {
+        const lastSenderId = (convo.lastMessage?.sender?._id || convo.lastMessage?.sender)?.toString();
+        const updatedLastMessage =
+          lastSenderId === targetId && typeof convo.lastMessage?.sender === 'object'
+            ? {
+                ...convo.lastMessage,
+                sender: { ...convo.lastMessage.sender, name },
+              }
+            : convo.lastMessage;
 
-      setConversations((prev) => prev.map(updateMembers));
-      setSelectedConversation((prev) => (prev ? updateMembers(prev) : prev));
+        return {
+          ...convo,
+          lastMessage: updatedLastMessage,
+          members: (convo.members || []).map((m) =>
+            (m?._id || m)?.toString() === targetId ? { ...m, name, avatar } : m
+          ),
+        };
+      };
+
+      setConversations((prev) => prev.map(updateConversationUsers));
+      setSelectedConversation((prev) => (prev ? updateConversationUsers(prev) : prev));
+      setMessages((prev) =>
+        prev.map((m) => {
+          const senderId = (m.sender?._id || m.sender)?.toString();
+          const replySenderId = (m.replyTo?.sender?._id || m.replyTo?.sender)?.toString();
+          const nextSender =
+            senderId === targetId && typeof m.sender === 'object'
+              ? { ...m.sender, name }
+              : m.sender;
+          const nextReply =
+            m.replyTo && replySenderId === targetId && typeof m.replyTo.sender === 'object'
+              ? { ...m.replyTo, sender: { ...m.replyTo.sender, name } }
+              : m.replyTo;
+          if (nextSender === m.sender && nextReply === m.replyTo) return m;
+          return { ...m, sender: nextSender, replyTo: nextReply };
+        })
+      );
 
       if (currentUserRef.current?._id?.toString() === targetId) {
         const updatedMe = { ...currentUserRef.current, name, avatar };
@@ -430,7 +650,7 @@ function Home() {
     });
 
     // remove group when current user is removed by an admin
-    socket.on('removedFromGroup', ({ conversationId }) => {
+    activeSocket.on('removedFromGroup', ({ conversationId }) => {
       const targetId = conversationId?.toString();
       setConversations((prev) =>
         prev.filter((c) => (c._id || c.id)?.toString() !== targetId)
@@ -447,7 +667,7 @@ function Home() {
     });
 
     // update edited message in active chat and sidebar preview
-    socket.on('messageEdited', ({ messageId, text }) => {
+    activeSocket.on('messageEdited', ({ messageId, text }) => {
       const targetId = messageId?.toString();
       setMessages((prev) =>
         prev.map((m) =>
@@ -468,15 +688,15 @@ function Home() {
     });
 
     // mark deleted message in active chat and sidebar preview
-    socket.on('messageDeleted', ({ messageId }) => {
+    activeSocket.on('messageDeleted', ({ messageId }) => {
       const targetId = messageId?.toString();
       setMessages((prev) =>
         prev.map((m) => {
           if ((m._id || m.id)?.toString() === targetId) {
-            return { ...m, isDeleted: true, text: '', reactions: [] };
+            return { ...m, isDeleted: true, text: '', reactions: [], attachment: null };
           }
           if (m.replyTo && (m.replyTo._id || m.replyTo)?.toString() === targetId) {
-            return { ...m, replyTo: { ...m.replyTo, isDeleted: true, text: '' } };
+            return { ...m, replyTo: { ...m.replyTo, isDeleted: true, text: '', attachment: null } };
           }
           return m;
         })
@@ -487,7 +707,13 @@ function Home() {
           if (lastId && lastId === targetId) {
             return {
               ...c,
-              lastMessage: { ...c.lastMessage, isDeleted: true, text: '', reactions: [] },
+              lastMessage: {
+                ...c.lastMessage,
+                isDeleted: true,
+                text: '',
+                reactions: [],
+                attachment: null,
+              },
             };
           }
           return c;
@@ -496,7 +722,7 @@ function Home() {
     });
 
     // update reactions on a message
-    socket.on('messageReacted', ({ messageId, reactions }) => {
+    activeSocket.on('messageReacted', ({ messageId, reactions }) => {
       const targetId = messageId?.toString();
       setMessages((prev) =>
         prev.map((m) =>
@@ -512,31 +738,32 @@ function Home() {
       if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
       if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-      socket.off('connect');
-      socket.off('disconnect');
-      socket.off('connect_error');
-      socket.off('onlineUsers');
-      socket.off('newConversation');
-      socket.off('newMessage');
-      socket.off('typing');
-      socket.off('stopTyping');
-      socket.off('messageDelivered');
-      socket.off('conversationUpdated');
-      socket.off('userLastSeen');
-      socket.off('userUpdated');
-      socket.off('removedFromGroup');
-      socket.off('messageEdited');
-      socket.off('messageDeleted');
-      socket.off('messageReacted');
+      if (restoredTimerRef.current) clearTimeout(restoredTimerRef.current);
+      window.removeEventListener('online', handleOnline);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      activeSocket.off('connect');
+      activeSocket.off('disconnect');
+      activeSocket.off('connect_error');
+      activeSocket.off('onlineUsers');
+      activeSocket.off('newConversation');
+      activeSocket.off('newMessage');
+      activeSocket.off('typing');
+      activeSocket.off('stopTyping');
+      activeSocket.off('messageDelivered');
+      activeSocket.off('messagesRead');
+      activeSocket.off('conversationUpdated');
+      activeSocket.off('userLastSeen');
+      activeSocket.off('userUpdated');
+      activeSocket.off('removedFromGroup');
+      activeSocket.off('messageEdited');
+      activeSocket.off('messageDeleted');
+      activeSocket.off('messageReacted');
     };
-    }, [showToast]);
+    }, [showToast, navigate]);
 
   // fetch latest 30 messages and mark as read via socket when conversation is selected
   useEffect(() => {
     if (!selectedConversation?._id) {
-      setMessages([]);
-      setHasMore(false);
-      setLoadingOlder(false);
       return;
     }
 
@@ -553,10 +780,14 @@ function Home() {
         hasMoreRef.current = list.length === 30;
         loadingOlderRef.current = false;
         setMessages(list);
+        setLoadedConversationId(conversationId);
         setHasMore(list.length === 30);
         setLoadingOlder(false);
       } catch (error) {
         console.error('Failed to load messages:', error);
+        if (active && selectedConversationRef.current?._id === conversationId) {
+          setLoadedConversationId(conversationId);
+        }
       }
     };
 
@@ -564,11 +795,6 @@ function Home() {
 
     // mark messages as read via socket
     socketRef.current?.emit('markAsRead', { conversationId });
-
-    // reset unread count in sidebar
-    setConversations((prev) =>
-      prev.map((c) => (c._id === conversationId ? { ...c, unreadCount: 0 } : c))
-    );
 
     return () => {
       active = false;
@@ -685,42 +911,120 @@ function Home() {
     });
   };
 
-  // handle sending message via socket
-  const handleSendMessage = (text, replyTo = null) => {
-    if (!selectedConversation?._id || !text.trim()) return;
+  // Emit optimistic message over socket with 8s timeout and duplicate-safe clientId
+  const emitOptimisticMessage = (tempMessage) => {
+    const { clientId, payload } = tempMessage;
+    const sock = socketRef.current;
 
-    socketRef.current?.emit(
-      'sendMessage',
-      {
-        conversationId: selectedConversation._id,
-        text: text.trim(),
-        ...(replyTo ? { replyTo } : {}),
-      },
-      (response) => {
-        if (response?.success) {
-          const newMessage = response.message;
-          setMessages((prev) => [...prev, newMessage]);
+    if (!sock || !sock.connected) {
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.tempId === clientId
+            ? { ...m, status: 'failed', errorText: 'No connection' }
+            : m
+        )
+      );
+      return;
+    }
 
-          setConversations((prev) => {
-            const targetId = selectedConversation._id;
-            const targetConvo =
-              prev.find((c) => c._id === targetId) || selectedConversation;
-
-            const updatedConversation = {
-              ...targetConvo,
-              lastMessage: newMessage,
-              unreadCount: 0,
-              updatedAt: newMessage.createdAt || new Date().toISOString(),
-            };
-
-            const remaining = prev.filter((c) => c._id !== targetId);
-            return [updatedConversation, ...remaining];
-          });
-        } else {
-          showToast(response?.message || 'Failed to send message');
+    sock
+      .timeout(8000)
+      .emit('sendMessage', { ...payload, clientId }, (error, response) => {
+        if (error || !response?.success) {
+          const errMsg = error ? 'Timed out' : response?.message || 'Failed to send';
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.tempId === clientId
+                ? { ...m, status: 'failed', errorText: errMsg }
+                : m
+            )
+          );
+          return;
         }
-      }
+
+        const newMessage = { ...response.message, tempId: clientId };
+        setMessages((prev) =>
+          prev.map((m) => (m.tempId === clientId ? newMessage : m))
+        );
+
+        setConversations((prev) => {
+          const targetId = newMessage.conversationId || payload.conversationId;
+          const targetConvo = prev.find((c) => c._id === targetId);
+          if (!targetConvo) return prev;
+
+          const updatedConversation = {
+            ...targetConvo,
+            lastMessage: newMessage,
+            unreadCount: 0,
+            updatedAt: newMessage.createdAt || new Date().toISOString(),
+          };
+
+          const remaining = prev.filter((c) => c._id !== targetId);
+          return [updatedConversation, ...remaining];
+        });
+      });
+  };
+
+  // handle sending message via socket with optimistic UI
+  const handleSendMessage = (text, replyTo = null, attachment = null) => {
+    const cleanText = typeof text === 'string' ? text.trim() : '';
+    if (!selectedConversation?._id || (!cleanText && !attachment)) return;
+
+    const clientId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const replyToObj =
+      replyTo && typeof replyTo === 'object'
+        ? replyTo
+        : replyTo
+          ? messagesRef.current.find((m) => m._id === replyTo) || null
+          : null;
+    const replyToId = replyToObj?._id || (typeof replyTo === 'string' ? replyTo : null);
+
+    const payload = {
+      conversationId: selectedConversation._id,
+      text: cleanText,
+      ...(attachment ? { attachment } : {}),
+      ...(replyToId ? { replyTo: replyToId } : {}),
+    };
+
+    const myId = currentUserRef.current?._id;
+    const tempMessage = {
+      _id: `temp-${clientId}`,
+      tempId: clientId,
+      clientId,
+      conversationId: selectedConversation._id,
+      sender: { _id: myId, name: currentUserRef.current?.name || 'You' },
+      text: cleanText,
+      attachment: attachment || null,
+      replyTo: replyToObj,
+      createdAt: new Date().toISOString(),
+      readBy: myId ? [myId] : [],
+      deliveredTo: myId ? [myId] : [],
+      reactions: [],
+      status: 'sending',
+      payload,
+    };
+
+    setMessages((prev) => [...prev, tempMessage]);
+    emitOptimisticMessage(tempMessage);
+  };
+
+  // Retry failed temporary message with the same clientId
+  const handleRetryMessage = (failedMessage) => {
+    if (!failedMessage?.tempId || !failedMessage?.payload) return;
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.tempId === failedMessage.tempId
+          ? { ...m, status: 'sending', errorText: '' }
+          : m
+      )
     );
+    emitOptimisticMessage({ ...failedMessage, status: 'sending', errorText: '' });
+  };
+
+  // Remove a failed temporary message from the active list
+  const handleDeleteTempMessage = (tempId) => {
+    if (!tempId) return;
+    setMessages((prev) => prev.filter((m) => m.tempId !== tempId));
   };
 
 
@@ -810,6 +1114,28 @@ function Home() {
     localStorage.setItem('user', JSON.stringify(updatedUser));
   };
 
+  // Block a user in 1-to-1 chats
+  const handleBlock = async (userId) => {
+    try {
+      await api.post(`/users/${userId}/block`);
+      const idStr = userId.toString();
+      setBlockedIds((prev) => (prev.includes(idStr) ? prev : [...prev, idStr]));
+    } catch (error) {
+      alert(error.response?.data?.message || 'Something went wrong');
+    }
+  };
+
+  // Unblock a user
+  const handleUnblock = async (userId) => {
+    try {
+      await api.delete(`/users/${userId}/block`);
+      const idStr = userId.toString();
+      setBlockedIds((prev) => prev.filter((id) => id !== idStr));
+    } catch (error) {
+      alert(error.response?.data?.message || 'Something went wrong');
+    }
+  };
+
   // Open another user's profile popup (never for current user)
   const handleOpenUserProfile = (userId) => {
     if (!userId || userId.toString() === currentUser?._id?.toString()) return;
@@ -831,6 +1157,7 @@ function Home() {
 
   // handle user logout
   const handleLogout = () => {
+    clearDrafts();
     disconnectSocket();
     localStorage.removeItem('token');
     localStorage.removeItem('user');
@@ -845,14 +1172,22 @@ function Home() {
       ) || null
     : null;
 
+  const messagesLoading = Boolean(
+    selectedConversation?._id && loadedConversationId !== selectedConversation._id
+  );
+
   return (
     <div
       className={`home-chat-layout ${selectedConversation ? 'chat-is-selected' : ''}`}
     >
+      {/* Top connection status banner */}
+      <ConnectionBanner status={connectionStatus} />
+
       {/* Left Sidebar */}
       <div className="home-sidebar-panel">
         <Sidebar
           conversations={conversations}
+          conversationsLoading={conversationsLoading}
           selectedConversation={selectedConversation}
           onSelectConversation={handleSelectConversation}
           onOpenNewChat={() => setIsNewChatOpen(true)}
@@ -866,6 +1201,8 @@ function Home() {
           onToggleMute={handleToggleMute}
           onOpenMyProfile={() => setMyProfileOpen(true)}
           socketStatus={socketStatus}
+          theme={theme}
+          onChangeTheme={handleChangeTheme}
         />
       </div>
 
@@ -874,22 +1211,33 @@ function Home() {
         <ChatWindow
           key={selectedConversation?._id || 'empty'}
           selectedConversation={selectedConversation}
-          messages={messages}
+          messages={selectedConversation && !messagesLoading ? messages : []}
+          messagesLoading={messagesLoading}
           currentUser={currentUser}
           onlineUserIds={onlineUserIds}
           lastSeenMap={lastSeenMap}
           onSendMessage={handleSendMessage}
-          onBack={() => setSelectedConversation(null)}
+          onRetryMessage={handleRetryMessage}
+          onDeleteTempMessage={handleDeleteTempMessage}
+          onBack={() => {
+            setSelectedConversation(null);
+            setMessages([]);
+            setLoadedConversationId(null);
+            setHasMore(false);
+            setLoadingOlder(false);
+          }}
           onDeleteChat={handleDeleteChat}
           onOpenGroupInfo={handleOpenGroupInfo}
           onOpenUserProfile={handleOpenUserProfile}
-          hasMore={hasMore}
+          hasMore={selectedConversation ? hasMore : false}
           loadingOlder={loadingOlder}
           onLoadOlder={loadOlderMessages}
           highlightedMsgId={highlightedMsgId}
           onScrollToMessage={scrollToMessage}
-          socket={socketRef.current}
+          socket={socket}
           onNotify={showToast}
+          blockedIds={blockedIds}
+          onUnblock={handleUnblock}
           typingUser={
             selectedConversation && typingInfo?.conversationId === selectedConversation._id
               ? typingInfo.name
@@ -899,19 +1247,23 @@ function Home() {
       </div>
 
       {/* New 1-to-1 Chat Modal */}
-      <NewChatModal
-        isOpen={isNewChatOpen}
-        onClose={() => setIsNewChatOpen(false)}
-        onSelectConversation={handleSelectConversation}
-        onNotify={showToast}
-      />
+      {isNewChatOpen && (
+        <NewChatModal
+          isOpen={isNewChatOpen}
+          onClose={() => setIsNewChatOpen(false)}
+          onSelectConversation={handleSelectConversation}
+          onNotify={showToast}
+        />
+      )}
 
       {/* New Group Chat Modal */}
-      <NewGroupModal
-        isOpen={isNewGroupOpen}
-        onClose={() => setIsNewGroupOpen(false)}
-        onSelectConversation={handleSelectConversation}
-      />
+      {isNewGroupOpen && (
+        <NewGroupModal
+          isOpen={isNewGroupOpen}
+          onClose={() => setIsNewGroupOpen(false)}
+          onSelectConversation={handleSelectConversation}
+        />
+      )}
 
       {/* Group Info Modal */}
       {groupInfoOpen && selectedConversation?.isGroup && (
@@ -941,6 +1293,10 @@ function Home() {
       {myProfileOpen && currentUser && (
         <MyProfileModal
           user={currentUser}
+          theme={theme}
+          onChangeTheme={handleChangeTheme}
+          blockedIds={blockedIds}
+          onUnblock={handleUnblock}
           onClose={() => setMyProfileOpen(false)}
           onUserChange={handleUserChange}
         />
@@ -950,10 +1306,14 @@ function Home() {
       {profileUserId && profileUserId !== currentUser?._id?.toString() && (
         <UserProfileModal
           userId={profileUserId}
+          currentUserId={currentUser?._id}
           conversation={profileConversation}
           onlineUserIds={onlineUserIds}
           lastSeenMap={lastSeenMap}
           isMuted={Boolean(profileConversation?.isMuted)}
+          blockedIds={blockedIds}
+          onBlock={handleBlock}
+          onUnblock={handleUnblock}
           onMessage={handleMessageUser}
           onToggleMute={handleToggleMute}
           onClose={() => setProfileUserId(null)}

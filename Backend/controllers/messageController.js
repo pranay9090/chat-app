@@ -1,6 +1,8 @@
 // Message controller
+import mongoose from 'mongoose';
 import Message from '../models/Message.js';
 import Conversation from '../models/Conversation.js';
+import { escapeRegex } from '../utils/regexHelpers.js';
 
 // get message history for a conversation
 export const getMessages = async (req, res) => {
@@ -8,8 +10,14 @@ export const getMessages = async (req, res) => {
     const { conversationId } = req.params;
     const currentUserId = req.user._id;
 
+    if (!mongoose.Types.ObjectId.isValid(conversationId)) {
+      return res.status(404).json({ message: 'Conversation not found' });
+    }
+
     // check conversation exists and user is a member
-    const conversation = await Conversation.findById(conversationId);
+    const conversation = await Conversation.findById(conversationId)
+      .select('members deletedBy')
+      .lean();
     if (!conversation) {
       return res.status(404).json({ message: 'Conversation not found' });
     }
@@ -46,11 +54,12 @@ export const getMessages = async (req, res) => {
       .populate('sender', 'name')
       .populate({
         path: 'replyTo',
-        select: 'text sender isDeleted',
+        select: 'text sender isDeleted attachment',
         populate: { path: 'sender', select: 'name' },
       })
       .sort({ createdAt: -1 })
-      .limit(30);
+      .limit(30)
+      .lean();
 
     messages.reverse();
 
@@ -61,16 +70,19 @@ export const getMessages = async (req, res) => {
   }
 };
 
-// Escape special regex characters
-const escapeRegex = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
 // search message history inside a conversation
 export const searchMessages = async (req, res) => {
   try {
     const { conversationId } = req.params;
     const currentUserId = req.user._id;
 
-    const conversation = await Conversation.findById(conversationId);
+    if (!mongoose.Types.ObjectId.isValid(conversationId)) {
+      return res.status(404).json({ message: 'Conversation not found' });
+    }
+
+    const conversation = await Conversation.findById(conversationId)
+      .select('members deletedBy')
+      .lean();
     if (!conversation) {
       return res.status(404).json({ message: 'Conversation not found' });
     }
@@ -104,11 +116,77 @@ export const searchMessages = async (req, res) => {
     const results = await Message.find(query)
       .sort({ createdAt: -1 })
       .limit(50)
-      .populate('sender', 'name');
+      .populate('sender', 'name')
+      .lean();
 
     return res.status(200).json(results);
   } catch (error) {
     console.error('Error searching messages:', error.message);
     return res.status(500).json({ message: 'Server error while searching messages' });
+  }
+};
+
+// fetch shared photos or files for a conversation
+export const getMedia = async (req, res) => {
+  try {
+    const { conversationId } = req.params;
+    const currentUserId = req.user._id;
+
+    if (!mongoose.Types.ObjectId.isValid(conversationId)) {
+      return res.status(404).json({ message: 'Conversation not found' });
+    }
+
+    const conversation = await Conversation.findById(conversationId)
+      .select('members deletedBy')
+      .lean();
+    if (!conversation) {
+      return res.status(404).json({ message: 'Conversation not found' });
+    }
+
+    const isMember = conversation.members.some(
+      (memberId) => memberId.toString() === currentUserId.toString()
+    );
+    if (!isMember) {
+      return res.status(403).json({ message: 'Access denied: You are not a member' });
+    }
+
+    const { kind, before } = req.query;
+    if (kind !== 'image' && kind !== 'file') {
+      return res.status(400).json({ message: 'Invalid media kind' });
+    }
+
+    const query = {
+      conversationId,
+      'attachment.kind': kind,
+      isDeleted: false,
+    };
+
+    const createdAtFilter = {};
+    const myDelete = conversation.deletedBy?.find(
+      (d) => d.user.toString() === currentUserId.toString()
+    );
+    if (myDelete) {
+      createdAtFilter.$gt = myDelete.deletedAt;
+    }
+    if (before) {
+      const beforeDate = new Date(before);
+      if (!isNaN(beforeDate.getTime())) {
+        createdAtFilter.$lt = beforeDate;
+      }
+    }
+    if (Object.keys(createdAtFilter).length > 0) {
+      query.createdAt = createdAtFilter;
+    }
+
+    const media = await Message.find(query)
+      .sort({ createdAt: -1 })
+      .limit(30)
+      .populate('sender', 'name')
+      .lean();
+
+    return res.status(200).json(media);
+  } catch (error) {
+    console.error('Error fetching media:', error.message);
+    return res.status(500).json({ message: 'Server error while fetching media' });
   }
 };

@@ -1,48 +1,26 @@
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
 import { X, Check } from 'lucide-react';
 import api from '../api/api';
+import { useUserSearch } from '../hooks/useUserSearch';
 import Avatar from './Avatar';
 import './AddMembersModal.css';
 
 // Modal to search and add new members to an existing group
 function AddMembersModal({ isOpen, conversation, onClose, onNotify }) {
   const [searchTerm, setSearchTerm] = useState('');
-  const [users, setUsers] = useState([]);
   const [selectedUsers, setSelectedUsers] = useState([]);
-  const [loading, setLoading] = useState(false);
   const [adding, setAdding] = useState(false);
 
-  // Fetch users with 300ms debounce and exclude existing group members
-  useEffect(() => {
-    if (!isOpen || !conversation) return;
-
-    const existingIds = new Set(
-      (conversation.members || []).map((m) => (m?._id || m)?.toString())
-    );
-
-    const debounceTimer = setTimeout(async () => {
-      setLoading(true);
-      try {
-        const trimmed = searchTerm.trim();
-        const response = await api.get('/users', {
-          params: trimmed ? { search: trimmed } : {},
-        });
-
-        const list = Array.isArray(response.data)
-          ? response.data
-          : response.data?.users || [];
-
-        setUsers(list.filter((u) => !existingIds.has(u._id?.toString())));
-      } catch (error) {
-        console.error('Error fetching users:', error);
-        setUsers([]);
-      } finally {
-        setLoading(false);
-      }
-    }, 300);
-
-    return () => clearTimeout(debounceTimer);
-  }, [searchTerm, isOpen, conversation]);
+  const existingIds = new Set(
+    (conversation?.members || []).map((m) => (m?._id || m)?.toString())
+  );
+  const { users, loading } = useUserSearch(
+    Boolean(isOpen && conversation),
+    searchTerm,
+    {
+      filterUsers: (list) => list.filter((u) => !existingIds.has(u._id?.toString())),
+    }
+  );
 
   // Toggle user selection
   const handleToggleUser = (user) => {
@@ -137,7 +115,17 @@ function AddMembersModal({ isOpen, conversation, onClose, onNotify }) {
 
           <div className="add-members-user-list">
             {loading ? (
-              <div className="add-members-status">Loading users...</div>
+              <div className="modal-skeleton-list" aria-label="Loading users">
+                {[0, 1, 2, 3].map((idx) => (
+                  <div key={idx} className="modal-skeleton-row">
+                    <span className="modal-skeleton-avatar skeleton-shimmer" />
+                    <div className="modal-skeleton-lines">
+                      <span className="modal-skeleton-line modal-skeleton-line-lg skeleton-shimmer" />
+                      <span className="modal-skeleton-line modal-skeleton-line-sm skeleton-shimmer" />
+                    </div>
+                  </div>
+                ))}
+              </div>
             ) : users.length === 0 ? (
               <div className="add-members-status">No users found</div>
             ) : (

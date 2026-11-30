@@ -1,17 +1,26 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect } from 'react';
 import { X, Phone, Mail, Copy, Check, MessageSquare, Bell, BellOff } from 'lucide-react';
 import api from '../api/api';
+import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import Avatar from './Avatar';
+import ConfirmModal from './ConfirmModal';
+import SharedMediaSection from './SharedMediaSection';
 import { formatLastSeen } from '../utils/chatHelpers';
 import './UserProfileModal.css';
+
+const DEFAULT_ABOUT = 'Hey there! I am using Chat App';
 
 // Modal showing another user's public profile, contact info, and quick actions
 function UserProfileModal({
   userId,
+  currentUserId,
   conversation,
   onlineUserIds = [],
   lastSeenMap = {},
   isMuted = false,
+  blockedIds = [],
+  onBlock,
+  onUnblock,
   onMessage,
   onToggleMute,
   onClose,
@@ -19,9 +28,10 @@ function UserProfileModal({
 }) {
   const [profile, setProfile] = useState(null);
   const [loading, setLoading] = useState(true);
-  const [copiedField, setCopiedField] = useState('');
   const [photoViewerOpen, setPhotoViewerOpen] = useState(false);
-  const copyTimerRef = useRef(null);
+  const [lightboxOpen, setLightboxOpen] = useState(false);
+  const [showBlockConfirm, setShowBlockConfirm] = useState(false);
+  const { copiedField, handleCopy } = useCopyFeedback();
 
   // Fetch user details when modal opens
   useEffect(() => {
@@ -46,7 +56,6 @@ function UserProfileModal({
     fetchUser();
     return () => {
       active = false;
-      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     };
   }, [userId, onClose, onNotify]);
 
@@ -54,6 +63,7 @@ function UserProfileModal({
   useEffect(() => {
     const handleKeyDown = (e) => {
       if (e.key === 'Escape') {
+        if (lightboxOpen || showBlockConfirm) return;
         if (photoViewerOpen) {
           setPhotoViewerOpen(false);
         } else {
@@ -63,18 +73,9 @@ function UserProfileModal({
     };
     document.addEventListener('keydown', handleKeyDown);
     return () => document.removeEventListener('keydown', handleKeyDown);
-  }, [photoViewerOpen, onClose]);
+  }, [lightboxOpen, showBlockConfirm, photoViewerOpen, onClose]);
 
   if (!userId) return null;
-
-  // Copy value to clipboard and show brief check mark
-  const handleCopy = (field, value) => {
-    if (!value) return;
-    navigator.clipboard.writeText(value);
-    setCopiedField(field);
-    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = setTimeout(() => setCopiedField(''), 1500);
-  };
 
   const isOnline = onlineUserIds.some((id) => id?.toString() === userId.toString());
   const effectiveMuted = conversation ? Boolean(conversation.isMuted) : isMuted;
@@ -104,7 +105,13 @@ function UserProfileModal({
         </button>
 
         {loading || !profile ? (
-          <div className="user-profile-loading">Loading...</div>
+          <div className="user-profile-skeleton" aria-label="Loading profile">
+            <div className="user-profile-skeleton-avatar skeleton-shimmer" />
+            <div className="user-profile-skeleton-name skeleton-shimmer" />
+            <div className="user-profile-skeleton-sub skeleton-shimmer" />
+            <div className="user-profile-skeleton-row skeleton-shimmer" />
+            <div className="user-profile-skeleton-row skeleton-shimmer" />
+          </div>
         ) : (
           <div className="user-profile-body">
             <div
@@ -130,6 +137,13 @@ function UserProfileModal({
             </span>
 
             <div className="user-profile-info-list">
+              <div className="user-profile-about-row">
+                <span className="user-profile-about-label">About</span>
+                <span className="user-profile-about-text">
+                  {profile.about || DEFAULT_ABOUT}
+                </span>
+              </div>
+
               <div className="user-profile-info-row">
                 <span className="info-row-icon" aria-hidden="true">
                   <Phone size={15} strokeWidth={1.75} />
@@ -204,9 +218,51 @@ function UserProfileModal({
                 </div>
               )}
             </div>
+
+            {conversation?._id && (
+              <SharedMediaSection
+                conversationId={conversation._id}
+                currentUserId={currentUserId}
+                onNotify={onNotify}
+                onLightboxChange={setLightboxOpen}
+              />
+            )}
+
+            {userId.toString() !== currentUserId?.toString() && (() => {
+              const isBlocked = blockedIds.includes(userId.toString());
+              return (
+                <button
+                  type="button"
+                  className={`user-profile-block-btn ${isBlocked ? 'is-blocked' : ''}`}
+                  onClick={() => {
+                    if (isBlocked) {
+                      onUnblock?.(userId);
+                    } else {
+                      setShowBlockConfirm(true);
+                    }
+                  }}
+                >
+                  {isBlocked ? 'Unblock' : 'Block'}
+                </button>
+              );
+            })()}
           </div>
         )}
       </div>
+
+      {/* Block User Confirmation Modal */}
+      <ConfirmModal
+        isOpen={showBlockConfirm}
+        title="Block user"
+        message={`Block ${profile?.name || 'this user'}? They won't be able to send you messages.`}
+        confirmText="Block"
+        variant="danger"
+        onCancel={() => setShowBlockConfirm(false)}
+        onConfirm={() => {
+          setShowBlockConfirm(false);
+          onBlock?.(userId);
+        }}
+      />
 
       {photoViewerOpen && profile?.avatar && (
         <div

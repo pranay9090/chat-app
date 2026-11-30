@@ -61,8 +61,11 @@
 }
 
 .modal-card.modal-card-profile {
-  max-width: 380px;
-  overflow: visible;
+  max-width: 400px;
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 
 .modal-header {
@@ -243,4 +246,47 @@
   max-height: 80vh;
   border-radius: var(--radius-lg);
   object-fit: contain;
+}
+
+/* Modal skeleton rows */
+.modal-skeleton-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 6px 4px;
+}
+
+.modal-skeleton-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 10px;
+}
+
+.modal-skeleton-avatar {
+  width: 38px;
+  height: 38px;
+  border-radius: var(--radius-full);
+  flex-shrink: 0;
+}
+
+.modal-skeleton-lines {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.modal-skeleton-line {
+  height: 11px;
+  border-radius: var(--radius-sm);
+}
+
+.modal-skeleton-line-lg {
+  width: 55%;
+}
+
+.modal-skeleton-line-sm {
+  width: 72%;
+  height: 9px;
 }

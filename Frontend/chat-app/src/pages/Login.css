@@ -22,7 +22,7 @@
   margin: auto;
   padding: 36px 44px;
   box-sizing: border-box;
-  background-color: rgba(17, 17, 20, 0.85);
+  background-color: var(--glass-surface);
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
   border: 1px solid var(--border);

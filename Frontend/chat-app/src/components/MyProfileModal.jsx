@@ -9,29 +9,52 @@ import {
   Mail,
   Copy,
   Check,
+  Moon,
+  Sun,
+  Monitor,
+  ChevronDown,
+  Lock,
 } from 'lucide-react';
 import api from '../api/api';
+import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import Avatar from './Avatar';
 import ConfirmModal from './ConfirmModal';
+import ChangePasswordModal from './ChangePasswordModal';
 import { resizeImage } from '../utils/imageHelpers';
 import './MyProfileModal.css';
 
+const DEFAULT_ABOUT = 'Hey there! I am using Chat App';
+
 // Modal for viewing and editing current user's profile
-function MyProfileModal({ user, onClose, onUserChange }) {
+function MyProfileModal({
+  user,
+  theme = 'dark',
+  onChangeTheme,
+  blockedIds = [],
+  onUnblock,
+  onClose,
+  onUserChange,
+}) {
   const [editingName, setEditingName] = useState(false);
   const [nameInput, setNameInput] = useState(user?.name || '');
+  const [editingAbout, setEditingAbout] = useState(false);
+  const [aboutInput, setAboutInput] = useState(user?.about || DEFAULT_ABOUT);
   const [saving, setSaving] = useState(false);
   const [photoMenuOpen, setPhotoMenuOpen] = useState(false);
   const [showRemoveConfirm, setShowRemoveConfirm] = useState(false);
+  const [changePasswordOpen, setChangePasswordOpen] = useState(false);
+  const [blockedOpen, setBlockedOpen] = useState(false);
+  const [blockedList, setBlockedList] = useState([]);
+  const [loadingBlocked, setLoadingBlocked] = useState(false);
   const [warningMessage, setWarningMessage] = useState('');
-  const [copiedField, setCopiedField] = useState('');
+  const { copiedField, handleCopy } = useCopyFeedback();
   const fileInputRef = useRef(null);
-  const copyTimerRef = useRef(null);
 
   // Close photo menu, warning, or modal on Escape
   useEffect(() => {
     const handleKeyDown = (e) => {
       if (e.key === 'Escape') {
+        if (changePasswordOpen) return;
         if (warningMessage) {
           setWarningMessage('');
         } else if (photoMenuOpen) {
@@ -44,9 +67,8 @@ function MyProfileModal({ user, onClose, onUserChange }) {
     document.addEventListener('keydown', handleKeyDown);
     return () => {
       document.removeEventListener('keydown', handleKeyDown);
-      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     };
-  }, [onClose, photoMenuOpen, showRemoveConfirm, warningMessage]);
+  }, [onClose, photoMenuOpen, showRemoveConfirm, warningMessage, changePasswordOpen]);
 
   // Close photo dropdown on outside click
   useEffect(() => {
@@ -113,13 +135,38 @@ function MyProfileModal({ user, onClose, onUserChange }) {
     }
   };
 
-  // Copy value to clipboard and show brief check mark
-  const handleCopy = (field, value) => {
-    if (!value) return;
-    navigator.clipboard.writeText(value);
-    setCopiedField(field);
-    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = setTimeout(() => setCopiedField(''), 1500);
+  // Save updated about bio
+  const handleSaveAbout = async (e) => {
+    e.preventDefault();
+    if (saving) return;
+
+    try {
+      setSaving(true);
+      const res = await api.put('/users/me/about', { about: aboutInput });
+      onUserChange?.(res.data);
+      setEditingAbout(false);
+    } catch (error) {
+      setWarningMessage(error.response?.data?.message || 'Something went wrong');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  // Toggle and load blocked users list when expanded
+  const handleToggleBlocked = async () => {
+    const nextOpen = !blockedOpen;
+    setBlockedOpen(nextOpen);
+    if (!nextOpen) return;
+
+    try {
+      setLoadingBlocked(true);
+      const res = await api.get('/users/blocked');
+      setBlockedList(Array.isArray(res.data) ? res.data : []);
+    } catch (error) {
+      setWarningMessage(error.response?.data?.message || 'Something went wrong');
+    } finally {
+      setLoadingBlocked(false);
+    }
   };
 
   return (
@@ -255,6 +302,62 @@ function MyProfileModal({ user, onClose, onUserChange }) {
             </div>
           )}
 
+          {/* About bio row */}
+          <div className="my-profile-about-section">
+            {editingAbout ? (
+              <form className="my-profile-about-form" onSubmit={handleSaveAbout}>
+                <textarea
+                  rows={2}
+                  maxLength={140}
+                  className="modal-input my-profile-about-textarea"
+                  value={aboutInput}
+                  onChange={(e) => setAboutInput(e.target.value)}
+                  autoFocus
+                />
+                <div className="my-profile-about-actions">
+                  <span className="my-profile-char-count">{aboutInput.length}/140</span>
+                  <div className="my-profile-about-btns">
+                    <button
+                      type="button"
+                      className="modal-btn-secondary"
+                      onClick={() => setEditingAbout(false)}
+                      disabled={saving}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      className="modal-btn-primary"
+                      disabled={saving}
+                    >
+                      Save
+                    </button>
+                  </div>
+                </div>
+              </form>
+            ) : (
+              <div className="my-profile-about-row">
+                <div className="my-profile-about-copy">
+                  <span className="my-profile-about-label">About</span>
+                  <span className="my-profile-about-text">{user.about || DEFAULT_ABOUT}</span>
+                </div>
+                <button
+                  type="button"
+                  className="my-profile-edit-btn"
+                  onClick={() => {
+                    setAboutInput(user.about || DEFAULT_ABOUT);
+                    setEditingAbout(true);
+                  }}
+                  disabled={saving}
+                  title="Edit about"
+                  aria-label="Edit about"
+                >
+                  <Pencil size={14} strokeWidth={1.75} />
+                </button>
+              </div>
+            )}
+          </div>
+
           <div className="my-profile-info-list">
             <div className="my-profile-info-row">
               <span className="my-info-icon" aria-hidden="true">
@@ -296,8 +399,93 @@ function MyProfileModal({ user, onClose, onUserChange }) {
               </button>
             </div>
           </div>
+
+          {onChangeTheme && (
+            <div className="my-profile-theme-box">
+              <span className="my-profile-theme-label">Appearance</span>
+              <div className="my-profile-theme-group" role="group" aria-label="Appearance theme">
+                {[
+                  { id: 'dark', label: 'Dark', Icon: Moon },
+                  { id: 'light', label: 'Light', Icon: Sun },
+                  { id: 'system', label: 'System', Icon: Monitor },
+                ].map(({ id, label, Icon }) => (
+                  <button
+                    key={id}
+                    type="button"
+                    className={`my-theme-pill ${theme === id ? 'is-active' : ''}`}
+                    onClick={() => onChangeTheme(id)}
+                  >
+                    <Icon size={13} strokeWidth={1.75} />
+                    <span>{label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <button
+            type="button"
+            className="my-profile-password-btn"
+            onClick={() => setChangePasswordOpen(true)}
+          >
+            <Lock size={14} strokeWidth={1.75} />
+            <span>Change password</span>
+          </button>
+
+          {/* Collapsible blocked users section */}
+          <div className="my-profile-blocked-section">
+            <button
+              type="button"
+              className="my-profile-blocked-toggle"
+              onClick={handleToggleBlocked}
+              aria-expanded={blockedOpen}
+            >
+              <span>Blocked users ({blockedIds.length})</span>
+              <ChevronDown
+                size={15}
+                strokeWidth={1.75}
+                className={`my-profile-blocked-chevron ${blockedOpen ? 'is-open' : ''}`}
+              />
+            </button>
+
+            {blockedOpen && (
+              <div className="my-profile-blocked-list">
+                {loadingBlocked ? (
+                  <p className="my-profile-blocked-empty">Loading...</p>
+                ) : blockedList.filter((u) => blockedIds.includes((u._id || u)?.toString())).length === 0 ? (
+                  <p className="my-profile-blocked-empty">No blocked users</p>
+                ) : (
+                  blockedList
+                    .filter((u) => blockedIds.includes((u._id || u)?.toString()))
+                    .map((u) => (
+                      <div key={u._id} className="my-profile-blocked-row">
+                        <div className="my-profile-blocked-user">
+                          <Avatar name={u.name} src={u.avatar} seed={u._id || u.name} size={30} />
+                          <span className="my-profile-blocked-name">{u.name}</span>
+                        </div>
+                        <button
+                          type="button"
+                          className="my-profile-unblock-btn"
+                          onClick={() => onUnblock?.(u._id)}
+                        >
+                          Unblock
+                        </button>
+                      </div>
+                    ))
+                )}
+              </div>
+            )}
+          </div>
         </div>
       </div>
+
+      {/* Change Password Modal */}
+      {changePasswordOpen && (
+        <ChangePasswordModal
+          isOpen={changePasswordOpen}
+          onClose={() => setChangePasswordOpen(false)}
+        />
+      )}
 
       {/* Remove Photo Confirmation Modal */}
       <ConfirmModal

@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { Eye, EyeOff } from 'lucide-react';
 import api from '../api/api';
+import useServerStatus from '../hooks/useServerStatus';
 import './Login.css';
 
 /**
@@ -10,6 +11,7 @@ import './Login.css';
  */
 function Login() {
   const navigate = useNavigate();
+  const serverStatus = useServerStatus();
 
   // --- Form State ---
   const [email, setEmail] = useState('');
@@ -26,6 +28,14 @@ function Login() {
 
   // Loading state during API request
   const [loading, setLoading] = useState(false);
+  const [slowRequest, setSlowRequest] = useState(false);
+  const slowTimerRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (slowTimerRef.current) clearTimeout(slowTimerRef.current);
+    };
+  }, []);
 
   // --- Validation Logic ---
   const validateForm = () => {
@@ -64,6 +74,11 @@ function Login() {
     }
 
     setLoading(true);
+    setSlowRequest(false);
+    if (slowTimerRef.current) clearTimeout(slowTimerRef.current);
+    slowTimerRef.current = setTimeout(() => {
+      setSlowRequest(true);
+    }, 3000);
 
     try {
       // Send login request to backend
@@ -84,7 +99,9 @@ function Login() {
         error.response?.data?.message || 'Login failed. Please check your credentials.';
       setServerError(errorMessage);
     } finally {
+      if (slowTimerRef.current) clearTimeout(slowTimerRef.current);
       setLoading(false);
+      setSlowRequest(false);
     }
   };
 
@@ -100,6 +117,20 @@ function Login() {
           <h1 className="login-heading">Login to your account</h1>
           <p className="login-subheading">Welcome back!</p>
         </div>
+
+        {/* Cold-start server status notice */}
+        {(serverStatus === 'waking' || serverStatus === 'down') && (
+          <div className="server-status-notice" role="status">
+            {serverStatus === 'waking' && (
+              <span className="server-status-spinner" aria-hidden="true" />
+            )}
+            <span>
+              {serverStatus === 'waking'
+                ? 'Waking up the server, this can take up to a minute...'
+                : 'Server is not responding. Please try again in a moment.'}
+            </span>
+          </div>
+        )}
 
         {/* Login form */}
         <form className="login-form" onSubmit={handleSubmit} noValidate>
@@ -170,7 +201,11 @@ function Login() {
             className="login-submit-btn"
             disabled={loading}
           >
-            {loading ? 'Logging in...' : 'Login'}
+            {loading
+              ? slowRequest
+                ? 'Waking up the server...'
+                : 'Logging in...'
+              : 'Login'}
           </button>
         </form>
 

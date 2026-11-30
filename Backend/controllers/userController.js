@@ -5,7 +5,10 @@
 
 import mongoose from 'mongoose';
 import User from '../models/User.js';
+import Conversation from '../models/Conversation.js';
 import { isValidAvatar } from '../utils/avatarCheck.js';
+import { getRelatedUserIds } from '../utils/presenceHelpers.js';
+import { escapeRegex } from '../utils/regexHelpers.js';
 
 // --- Get All Users ---
 // Route: GET /api/users
@@ -21,8 +24,7 @@ export const getAllUsers = async (req, res) => {
     };
 
     // If search term is present, perform case-insensitive regex search
-    if (search && search.trim() !== '') {
-      const escapeRegex = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (typeof search === 'string' && search.trim() !== '') {
       const searchRegex = new RegExp(escapeRegex(search.trim()), "i");
       query.$or = [
         { name: searchRegex },
@@ -30,10 +32,12 @@ export const getAllUsers = async (req, res) => {
       ];
     }
 
-    // Fetch users excluding passwords and sort newest first
+    // Fetch public directory fields only (no password, phone, or lastSeen)
     const users = await User.find(query)
-      .select('-password')
-      .sort({ createdAt: -1 });
+      .select('name email avatar')
+      .sort({ createdAt: -1 })
+      .limit(30)
+      .lean();
 
     return res.status(200).json(users);
   } catch (error) {
@@ -44,15 +48,27 @@ export const getAllUsers = async (req, res) => {
   }
 };
 
-// Get a user's public profile by id
+// Get a contact's profile by id (restricted to self or shared conversation members)
 export const getUserById = async (req, res) => {
   try {
-    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+    const targetId = req.params.id;
+    if (!mongoose.Types.ObjectId.isValid(targetId)) {
       return res.status(404).json({ message: 'User not found' });
     }
-    const user = await User.findById(req.params.id).select(
-      'name email phone avatar lastSeen'
-    );
+
+    const isSelf = targetId.toString() === req.user._id.toString();
+    if (!isSelf) {
+      const sharedConversation = await Conversation.exists({
+        members: { $all: [req.user._id, targetId] },
+      });
+      if (!sharedConversation) {
+        return res.status(403).json({ message: 'Access denied' });
+      }
+    }
+
+    const user = await User.findById(targetId)
+      .select('name email phone avatar lastSeen about')
+      .lean();
     if (!user) {
       return res.status(404).json({ message: 'User not found' });
     }
@@ -66,7 +82,7 @@ export const getUserById = async (req, res) => {
 // Update logged-in user's display name
 export const updateMyName = async (req, res) => {
   try {
-    const trimmed = typeof req.body.name === 'string' ? req.body.name.trim() : '';
+    const trimmed = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     if (!trimmed || trimmed.length > 40) {
       return res.status(400).json({ message: 'Name must be between 1 and 40 characters' });
     }
@@ -76,11 +92,17 @@ export const updateMyName = async (req, res) => {
 
     const io = req.app.get('io');
     if (io) {
-      io.emit('userUpdated', {
+      const sockets = await io.in(req.user._id.toString()).fetchSockets();
+      sockets.forEach((s) => {
+        s.userName = req.user.name;
+      });
+      const relatedIds = await getRelatedUserIds(req.user._id);
+      const payload = {
         userId: req.user._id,
         name: req.user.name,
         avatar: req.user.avatar,
-      });
+      };
+      relatedIds.forEach((id) => io.to(id).emit('userUpdated', payload));
     }
 
     return res.status(200).json(req.user);
@@ -93,7 +115,7 @@ export const updateMyName = async (req, res) => {
 // Update logged-in user's avatar photo
 export const updateMyAvatar = async (req, res) => {
   try {
-    const { avatar } = req.body;
+    const { avatar } = req.body || {};
     if (!isValidAvatar(avatar)) {
       return res.status(400).json({ message: 'Invalid image' });
     }
@@ -103,16 +125,95 @@ export const updateMyAvatar = async (req, res) => {
 
     const io = req.app.get('io');
     if (io) {
-      io.emit('userUpdated', {
+      const sockets = await io.in(req.user._id.toString()).fetchSockets();
+      sockets.forEach((s) => {
+        s.userName = req.user.name;
+      });
+      const relatedIds = await getRelatedUserIds(req.user._id);
+      const payload = {
         userId: req.user._id,
         name: req.user.name,
         avatar: req.user.avatar,
-      });
+      };
+      relatedIds.forEach((id) => io.to(id).emit('userUpdated', payload));
     }
 
     return res.status(200).json(req.user);
   } catch (error) {
     console.error('Error updating avatar:', error.message);
     return res.status(500).json({ message: 'Server error while updating avatar' });
+  }
+};
+
+// Update logged-in user's about bio
+export const updateMyAbout = async (req, res) => {
+  try {
+    const trimmed = typeof req.body?.about === 'string' ? req.body.about.trim() : '';
+    if (trimmed.length > 140) {
+      return res.status(400).json({ message: 'About is too long' });
+    }
+
+    req.user.about = trimmed || 'Hey there! I am using Chat App';
+    await req.user.save();
+
+    return res.status(200).json(req.user);
+  } catch (error) {
+    console.error('Error updating about:', error.message);
+    return res.status(500).json({ message: 'Server error while updating about' });
+  }
+};
+
+// Block another user in 1-to-1 chats
+export const blockUser = async (req, res) => {
+  try {
+    const targetId = req.params.id;
+    const myId = req.user._id;
+
+    if (!mongoose.Types.ObjectId.isValid(targetId)) {
+      return res.status(404).json({ message: 'User not found' });
+    }
+    if (targetId.toString() === myId.toString()) {
+      return res.status(400).json({ message: 'Cannot block yourself' });
+    }
+
+    const targetUser = await User.findById(targetId).select('_id').lean();
+    if (!targetUser) {
+      return res.status(404).json({ message: 'User not found' });
+    }
+
+    await User.updateOne({ _id: myId }, { $addToSet: { blockedUsers: targetId } });
+    return res.status(200).json({ success: true });
+  } catch (error) {
+    console.error('Error blocking user:', error.message);
+    return res.status(500).json({ message: 'Server error while blocking user' });
+  }
+};
+
+// Unblock a user
+export const unblockUser = async (req, res) => {
+  try {
+    const targetId = req.params.id;
+    if (!mongoose.Types.ObjectId.isValid(targetId)) {
+      return res.status(404).json({ message: 'User not found' });
+    }
+
+    await User.updateOne({ _id: req.user._id }, { $pull: { blockedUsers: targetId } });
+    return res.status(200).json({ success: true });
+  } catch (error) {
+    console.error('Error unblocking user:', error.message);
+    return res.status(500).json({ message: 'Server error while unblocking user' });
+  }
+};
+
+// List users blocked by the current user
+export const getBlockedUsers = async (req, res) => {
+  try {
+    const me = await User.findById(req.user._id)
+      .populate('blockedUsers', 'name email avatar')
+      .lean();
+    return res.status(200).json(me?.blockedUsers || []);
+  } catch (error) {
+    console.error('Error fetching blocked users:', error.message);
+    return res.status(500).json({ message: 'Server error while fetching blocked users' });
   }
 };

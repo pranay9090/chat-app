@@ -1,6 +1,22 @@
 // Message model
 import mongoose from 'mongoose';
 
+// Optional uploaded image or document metadata
+const attachmentSchema = new mongoose.Schema(
+  {
+    url: String,
+    publicId: String,
+    resourceType: String,
+    kind: { type: String, enum: ['image', 'file'] },
+    name: String,
+    size: Number,
+    mimeType: String,
+    width: { type: Number, default: 0 },
+    height: { type: Number, default: 0 },
+  },
+  { _id: false }
+);
+
 const messageSchema = new mongoose.Schema(
   {
     // Conversation reference
@@ -22,6 +38,13 @@ const messageSchema = new mongoose.Schema(
       type: String,
       default: '',
       trim: true,
+      maxlength: [4000, 'Message cannot exceed 4000 characters'],
+    },
+
+    // Optional image or file attachment
+    attachment: {
+      type: attachmentSchema,
+      default: null,
     },
 
     // Optional reference to the message being replied to
@@ -65,6 +88,12 @@ const messageSchema = new mongoose.Schema(
       },
     ],
 
+    // Optional client-generated id for duplicate-safe retries
+    clientId: {
+      type: String,
+      default: null,
+    },
+
     // Users who have received this message
     deliveredTo: [
       {
@@ -79,8 +108,14 @@ const messageSchema = new mongoose.Schema(
   }
 );
 
-// Index for fast conversation history queries
+// Indexes for conversation history, unread counts, delivery catch-up, and search
 messageSchema.index({ conversationId: 1, createdAt: 1 });
+messageSchema.index({ conversationId: 1, readBy: 1, createdAt: -1 });
+messageSchema.index({ conversationId: 1, deliveredTo: 1, sender: 1 });
+messageSchema.index({ conversationId: 1, isDeleted: 1, isSystem: 1, createdAt: -1 });
+messageSchema.index({ conversationId: 1, 'attachment.kind': 1, isDeleted: 1, createdAt: -1 });
+messageSchema.index({ sender: 1, clientId: 1 });
+messageSchema.index({ text: 'text' });
 
 const Message = mongoose.model('Message', messageSchema);
 

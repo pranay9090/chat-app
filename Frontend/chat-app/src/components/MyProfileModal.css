@@ -1,10 +1,13 @@
 /* MyProfileModal specific styles */
 
 .my-profile-body {
-  padding: 24px;
+  padding: 20px 24px 24px;
   display: flex;
   flex-direction: column;
   align-items: center;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .my-profile-avatar-wrap {
@@ -46,9 +49,9 @@
 
 .photo-menu-dropdown {
   position: absolute;
-  top: 50%;
-  left: calc(100% + 12px);
-  transform: translateY(-50%);
+  top: calc(100% + 8px);
+  left: 50%;
+  transform: translateX(-50%);
   min-width: 196px;
   background-color: var(--surface-2);
   border: 1px solid var(--border);
@@ -59,15 +62,6 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
-}
-
-@media (max-width: 560px) {
-  .photo-menu-dropdown {
-    left: auto;
-    right: -3.5rem;
-    top: calc(100% + 8px);
-    transform: none;
-  }
 }
 
 .photo-menu-item {
@@ -194,4 +188,247 @@
 .my-copy-btn:hover {
   background-color: var(--surface-hover);
   color: var(--text);
+}
+
+.my-profile-theme-box {
+  width: 100%;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.my-profile-theme-label {
+  font-size: 0.82rem;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.my-profile-theme-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  background-color: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  flex-shrink: 0;
+}
+
+.my-theme-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 9px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.78rem;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--ease-state), color var(--ease-state);
+}
+
+.my-theme-pill:hover {
+  color: var(--text);
+}
+
+.my-theme-pill.is-active {
+  background-color: var(--surface-2);
+  color: var(--text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+}
+
+.my-profile-about-section {
+  width: 100%;
+  margin-top: 14px;
+}
+
+.my-profile-about-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  background-color: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+}
+
+.my-profile-about-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.my-profile-about-label {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.my-profile-about-text {
+  font-size: 0.86rem;
+  color: var(--text);
+  line-height: 1.4;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.my-profile-about-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.my-profile-about-textarea {
+  resize: none;
+  font-size: 0.86rem;
+  line-height: 1.4;
+  padding: 9px 12px;
+}
+
+.my-profile-about-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.my-profile-char-count {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.my-profile-about-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.my-profile-password-btn {
+  width: 100%;
+  margin-top: 14px;
+  padding: 9px 14px;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  color: var(--accent-soft);
+  font-size: 0.86rem;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  transition: background-color var(--ease-state);
+}
+
+.my-profile-password-btn:hover {
+  background-color: var(--surface-hover);
+}
+
+.my-profile-blocked-section {
+  width: 100%;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.my-profile-blocked-toggle {
+  width: 100%;
+  background: transparent;
+  border: none;
+  padding: 4px 2px;
+  color: var(--text-secondary);
+  font-size: 0.84rem;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.my-profile-blocked-toggle:hover {
+  color: var(--text);
+}
+
+.my-profile-blocked-chevron {
+  color: var(--text-muted);
+  transition: transform var(--ease-state);
+}
+
+.my-profile-blocked-chevron.is-open {
+  transform: rotate(180deg);
+}
+
+.my-profile-blocked-list {
+  margin-top: 8px;
+  max-height: 150px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.my-profile-blocked-empty {
+  margin: 4px 0;
+  font-size: 0.82rem;
+  color: var(--text-muted);
+}
+
+.my-profile-blocked-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--radius-md);
+  background-color: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+.my-profile-blocked-user {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.my-profile-blocked-name {
+  font-size: 0.84rem;
+  font-weight: 500;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.my-profile-unblock-btn {
+  padding: 4px 10px;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--accent-soft);
+  font-size: 0.78rem;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color var(--ease-state);
+}
+
+.my-profile-unblock-btn:hover {
+  background-color: var(--surface-hover);
 }

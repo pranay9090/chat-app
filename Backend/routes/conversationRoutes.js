@@ -17,6 +17,7 @@ import {
   togglePin,
   toggleMute,
   changeGroupAvatar,
+  changeGroupDescription,
 } from '../controllers/conversationController.js';
 import { protect } from '../middleware/authMiddleware.js';
 
@@ -33,6 +34,7 @@ router.get('/', protect, getMyConversations);
 router.put('/:id/pin', protect, togglePin);
 router.put('/:id/mute', protect, toggleMute);
 router.put('/:id/avatar', protect, changeGroupAvatar);
+router.put('/:id/description', protect, changeGroupDescription);
 router.put('/:id/rename', protect, renameGroup);
 router.put('/:id/members', protect, addMembers);
 router.delete('/:id/members/:userId', protect, removeMember);

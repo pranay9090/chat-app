@@ -40,6 +40,10 @@ const populateConversation = (conversation) =>
 // Validate group exists, user is a member, and user is an admin
 const getAdminGroup = async (req, res) => {
   const myId = req.user._id.toString();
+  if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+    res.status(404).json({ message: 'Conversation not found' });
+    return null;
+  }
   const conversation = await Conversation.findById(req.params.id);
   if (!conversation) {
     res.status(404).json({ message: 'Conversation not found' });
@@ -76,12 +80,26 @@ export const createOrGetConversation = async (req, res) => {
       });
     }
 
+    // Check if other user ID is valid and exists
+    if (!mongoose.Types.ObjectId.isValid(userId)) {
+      return res.status(400).json({
+        message: 'Invalid user ID',
+      });
+    }
+
     const currentUserId = req.user._id;
 
     // Prevent creating a conversation with oneself
     if (userId.toString() === currentUserId.toString()) {
       return res.status(400).json({
         message: 'Cannot create a conversation with yourself',
+      });
+    }
+
+    const targetUser = await User.findById(userId).select('_id');
+    if (!targetUser) {
+      return res.status(404).json({
+        message: 'User not found',
       });
     }
 
@@ -132,34 +150,45 @@ export const createOrGetConversation = async (req, res) => {
 // Body: { name, memberIds } - Group name and array of other user IDs (minimum 2 other members)
 export const createGroup = async (req, res) => {
   try {
-    const { name, memberIds } = req.body;
+    const { name, memberIds } = req.body || {};
     const currentUserId = req.user._id.toString();
 
     // 1. Validate group name
-    if (!name || !name.trim()) {
+    if (typeof name !== 'string' || !name.trim() || name.trim().length > 60) {
       return res.status(400).json({
-        message: 'Group name is required',
+        message: 'Group name must be between 1 and 60 characters',
       });
     }
 
-    // 2. Validate memberIds: must have at least 2 other members (3+ including current user)
-    if (!memberIds || !Array.isArray(memberIds) || memberIds.length < 2) {
+    // 2. Validate memberIds: must have at least 2 valid distinct other members
+    if (!Array.isArray(memberIds) || memberIds.length < 2) {
       return res.status(400).json({
         message: 'A group chat requires at least 2 other members',
       });
     }
 
-    // 3. Combine current user with other member IDs and remove duplicates
-    const allMemberIds = Array.from(
-      new Set([...memberIds.map((id) => id.toString()), currentUserId])
+    const otherIds = Array.from(
+      new Set(
+        memberIds
+          .map((id) => id?.toString())
+          .filter((id) => id && id !== currentUserId && mongoose.Types.ObjectId.isValid(id))
+      )
     );
 
-    // Double check that there are at least 3 distinct participants
-    if (allMemberIds.length < 3) {
+    if (otherIds.length < 2) {
       return res.status(400).json({
-        message: 'A group chat requires at least 2 other distinct members',
+        message: 'A group chat requires at least 2 other valid members',
       });
     }
+
+    const validOtherUsers = await User.find({ _id: { $in: otherIds } }).select('_id');
+    if (validOtherUsers.length < 2) {
+      return res.status(400).json({
+        message: 'A group chat requires at least 2 existing users',
+      });
+    }
+
+    const allMemberIds = [...validOtherUsers.map((u) => u._id.toString()), currentUserId];
 
     // 4. Create the group conversation with creator as admin
     let groupConversation = await Conversation.create({
@@ -204,7 +233,7 @@ export const getMyConversations = async (req, res) => {
   try {
     const currentUserId = req.user._id;
 
-    // 1. Find all conversations containing current user
+    // 1. Find all conversations containing current user as lean plain objects
     const conversations = await Conversation.find({
       members: currentUserId,
     })
@@ -216,17 +245,18 @@ export const getMyConversations = async (req, res) => {
           select: 'name',
         },
       })
-      .sort({ updatedAt: -1 });
+      .sort({ updatedAt: -1 })
+      .lean();
 
-    // 2. Count unread messages for each conversation using a simple loop
-    const conversationsWithUnread = [];
+    // 2. Keep active (non-deleted or re-activated) conversations and prepare single unread aggregation
+    const activeConvos = [];
+    const matchBranches = [];
+
     for (const conversation of conversations) {
-      // Check if current user deleted this chat
       const myDelete = conversation.deletedBy?.find(
         (d) => d.user.toString() === currentUserId.toString()
       );
 
-      // Skip deleted chat unless a newer message arrived after deletion
       if (
         myDelete &&
         (!conversation.lastMessage ||
@@ -235,29 +265,43 @@ export const getMyConversations = async (req, res) => {
         continue;
       }
 
-      // Unread messages = messages in this conversation where readBy does not contain me
-      const unreadQuery = {
-        conversationId: conversation._id,
-        readBy: { $ne: currentUserId },
-      };
-      if (myDelete) {
-        unreadQuery.createdAt = { $gt: myDelete.deletedAt };
-      }
-      const unreadCount = await Message.countDocuments(unreadQuery);
-
-      // Convert Mongoose document to plain JavaScript object and attach unread, pin, and mute flags
-      const conversationObject = conversation.toObject();
-      conversationObject.unreadCount = unreadCount;
-      conversationObject.isPinned = (conversation.pinnedBy || []).some(
-        (id) => id.toString() === currentUserId.toString()
+      activeConvos.push(conversation);
+      matchBranches.push(
+        myDelete
+          ? { conversationId: conversation._id, createdAt: { $gt: myDelete.deletedAt } }
+          : { conversationId: conversation._id }
       );
-      conversationObject.isMuted = (conversation.mutedBy || []).some(
-        (id) => id.toString() === currentUserId.toString()
-      );
-      delete conversationObject.pinnedBy;
-      delete conversationObject.mutedBy;
-      conversationsWithUnread.push(conversationObject);
     }
+
+    // 3. Batch unread counts in a single aggregation query
+    const unreadCountsByConvo = new Map();
+    if (matchBranches.length > 0) {
+      const unreadRows = await Message.aggregate([
+        { $match: { readBy: { $ne: currentUserId }, $or: matchBranches } },
+        { $group: { _id: '$conversationId', count: { $sum: 1 } } },
+      ]);
+      unreadRows.forEach((row) => {
+        unreadCountsByConvo.set(row._id.toString(), row.count);
+      });
+    }
+
+    // 4. Attach unread, pin, and mute flags without exposing pinnedBy/mutedBy lists
+    const conversationsWithUnread = activeConvos.map((conversation) => {
+      const convoId = conversation._id.toString();
+      const isPinned = (conversation.pinnedBy || []).some(
+        (id) => id.toString() === currentUserId.toString()
+      );
+      const isMuted = (conversation.mutedBy || []).some(
+        (id) => id.toString() === currentUserId.toString()
+      );
+      const { pinnedBy: _p, mutedBy: _m, ...rest } = conversation;
+      return {
+        ...rest,
+        unreadCount: unreadCountsByConvo.get(convoId) || 0,
+        isPinned,
+        isMuted,
+      };
+    });
 
     return res.status(200).json(conversationsWithUnread);
   } catch (error) {
@@ -272,6 +316,9 @@ export const getMyConversations = async (req, res) => {
 export const deleteConversation = async (req, res) => {
   try {
     const myId = req.user._id;
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(404).json({ message: 'Conversation not found' });
+    }
     const conversation = await Conversation.findById(req.params.id);
     if (!conversation) {
       return res.status(404).json({ message: 'Conversation not found' });
@@ -322,6 +369,9 @@ export const deleteConversation = async (req, res) => {
 export const leaveGroup = async (req, res) => {
   try {
     const myId = req.user._id;
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(404).json({ message: 'Conversation not found' });
+    }
     const conversation = await Conversation.findById(req.params.id);
     if (!conversation) {
       return res.status(404).json({ message: 'Conversation not found' });
@@ -397,9 +447,9 @@ export const renameGroup = async (req, res) => {
     const conversation = await getAdminGroup(req, res);
     if (!conversation) return;
 
-    const { name } = req.body;
-    if (!name || !name.trim()) {
-      return res.status(400).json({ message: 'Group name is required' });
+    const { name } = req.body || {};
+    if (typeof name !== 'string' || !name.trim() || name.trim().length > 60) {
+      return res.status(400).json({ message: 'Group name must be between 1 and 60 characters' });
     }
 
     conversation.name = name.trim();
@@ -494,6 +544,9 @@ export const removeMember = async (req, res) => {
     if (!conversation) return;
 
     const targetUserId = req.params.userId;
+    if (!mongoose.Types.ObjectId.isValid(targetUserId)) {
+      return res.status(404).json({ message: 'User is not a member of this group' });
+    }
     if (targetUserId.toString() === req.user._id.toString()) {
       return res.status(400).json({ message: 'Cannot remove yourself, leave the group instead' });
     }
@@ -547,6 +600,9 @@ export const makeAdmin = async (req, res) => {
     if (!conversation) return;
 
     const targetUserId = req.params.userId;
+    if (!mongoose.Types.ObjectId.isValid(targetUserId)) {
+      return res.status(404).json({ message: 'User is not a member of this group' });
+    }
     const isTargetMember = conversation.members.some(
       (id) => id.toString() === targetUserId.toString()
     );
@@ -591,6 +647,9 @@ export const makeAdmin = async (req, res) => {
 export const togglePin = async (req, res) => {
   try {
     const myId = req.user._id;
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(404).json({ message: 'Conversation not found' });
+    }
     const conversation = await Conversation.findById(req.params.id);
     if (!conversation) {
       return res.status(404).json({ message: 'Conversation not found' });
@@ -637,6 +696,9 @@ export const togglePin = async (req, res) => {
 export const toggleMute = async (req, res) => {
   try {
     const myId = req.user._id;
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(404).json({ message: 'Conversation not found' });
+    }
     const conversation = await Conversation.findById(req.params.id);
     if (!conversation) {
       return res.status(404).json({ message: 'Conversation not found' });
@@ -680,7 +742,7 @@ export const changeGroupAvatar = async (req, res) => {
     const conversation = await getAdminGroup(req, res);
     if (!conversation) return;
 
-    const { avatar } = req.body;
+    const { avatar } = req.body || {};
     if (!isValidAvatar(avatar)) {
       return res.status(400).json({ message: 'Invalid image' });
     }
@@ -705,5 +767,45 @@ export const changeGroupAvatar = async (req, res) => {
   } catch (error) {
     console.error('Error changing group avatar:', error.message);
     return res.status(500).json({ message: 'Server error while updating group photo' });
+  }
+};
+
+// Change group description (admin only)
+export const changeGroupDescription = async (req, res) => {
+  try {
+    const conversation = await getAdminGroup(req, res);
+    if (!conversation) return;
+
+    const trimmed = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
+    if (trimmed.length > 200) {
+      return res.status(400).json({ message: 'Group description must be 200 characters or less' });
+    }
+
+    const hadDesc = Boolean(conversation.description);
+    if (!trimmed && !hadDesc) {
+      return res.status(200).json({ success: true });
+    }
+
+    conversation.description = trimmed;
+    const sysText = !trimmed
+      ? `${req.user.name} removed the group description`
+      : !hadDesc
+        ? `${req.user.name} added a group description`
+        : `${req.user.name} changed the group description`;
+    const sysMsg = await createSystemMessage(conversation, req.user._id, sysText);
+    await populateConversation(conversation);
+    const convoObj = conversation.toObject();
+
+    const io = req.app.get('io');
+    if (io) {
+      const allIds = conversation.members.map((m) => m._id || m);
+      emitToUsers(io, allIds, 'conversationUpdated', convoObj);
+      emitToUsers(io, allIds, 'newMessage', sysMsg);
+    }
+
+    return res.status(200).json({ success: true });
+  } catch (error) {
+    console.error('Error changing group description:', error.message);
+    return res.status(500).json({ message: 'Server error while updating group description' });
   }
 };

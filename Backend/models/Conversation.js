@@ -25,6 +25,13 @@ const conversationSchema = new mongoose.Schema(
       default: '',
     },
 
+    // Optional group description
+    description: {
+      type: String,
+      default: '',
+      maxlength: 200,
+    },
+
     // Array of User IDs participating in the conversation
     members: [
       {

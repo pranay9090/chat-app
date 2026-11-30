@@ -11,9 +11,12 @@ import {
   LogOut,
   Bell,
   MessageCircle,
+  Sun,
+  Moon,
 } from 'lucide-react';
 import Avatar from './Avatar';
 import ConfirmModal from './ConfirmModal';
+import { resolveTheme } from '../utils/themeHelpers';
 import {
   getOtherMember,
   getChatName,
@@ -21,11 +24,13 @@ import {
   getChatAvatar,
   formatSidebarTime,
 } from '../utils/chatHelpers';
+import { getAttachmentPreview } from '../utils/fileHelpers';
 import './Sidebar.css';
 
 // Sidebar component showing header, search, conversation list, and user footer
 function Sidebar({
   conversations,
+  conversationsLoading = false,
   selectedConversation,
   onSelectConversation,
   onOpenNewChat,
@@ -39,14 +44,30 @@ function Sidebar({
   onToggleMute,
   onOpenMyProfile,
   socketStatus = 'connecting',
+  theme = 'dark',
+  onChangeTheme,
 }) {
   const [searchTerm, setSearchTerm] = useState('');
+  const [activeFilter, setActiveFilter] = useState('All');
   const [dropdownOpen, setDropdownOpen] = useState(false);
-  const [openRowMenuId, setOpenRowMenuId] = useState(null);
+  const [rowMenu, setRowMenu] = useState(null);
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
   const dropdownRef = useRef(null);
+  const searchInputRef = useRef(null);
+  const chatListRef = useRef(null);
 
   const myId = currentUser?._id;
+  const openRowMenuId = rowMenu?.convoId || null;
+
+  // Focus search bar on Ctrl+K / Cmd+K shortcut event
+  useEffect(() => {
+    const handleFocusSearch = () => {
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    };
+    window.addEventListener('focus-sidebar-search', handleFocusSearch);
+    return () => window.removeEventListener('focus-sidebar-search', handleFocusSearch);
+  }, []);
 
   // close profile logout dropdown when clicking outside
   useEffect(() => {
@@ -64,40 +85,60 @@ function Sidebar({
     };
   }, [dropdownOpen]);
 
-  // close row action menu on outside click or Escape key
+  // close row action menu on outside click, list scroll, or Escape key
   useEffect(() => {
-    if (!openRowMenuId) return;
+    if (!rowMenu) return;
 
-    const handleOutsideClick = () => {
-      setOpenRowMenuId(null);
-    };
+    const handleClose = () => setRowMenu(null);
     const handleEscape = (event) => {
       if (event.key === 'Escape') {
-        setOpenRowMenuId(null);
+        setRowMenu(null);
       }
     };
 
-    document.addEventListener('click', handleOutsideClick);
+    const listEl = chatListRef.current;
+    document.addEventListener('click', handleClose);
     document.addEventListener('keydown', handleEscape);
+    listEl?.addEventListener('scroll', handleClose);
     return () => {
-      document.removeEventListener('click', handleOutsideClick);
+      document.removeEventListener('click', handleClose);
       document.removeEventListener('keydown', handleEscape);
+      listEl?.removeEventListener('scroll', handleClose);
     };
-  }, [openRowMenuId]);
+  }, [rowMenu]);
 
-  // filter by search term and sort pinned chats first while keeping order inside each group
+  // Count conversations with unread messages
+  const unreadChatCount = useMemo(
+    () => conversations.filter((convo) => (convo.unreadCount || 0) > 0).length,
+    [conversations]
+  );
+
+  // Filter by active pill and search term, keeping pinned chats first
   const sortedConversations = useMemo(() => {
     const query = searchTerm.trim().toLowerCase();
-    const filtered = query
-      ? conversations.filter((convo) =>
-          getChatName(convo, myId).toLowerCase().includes(query)
-        )
-      : conversations;
+    const selectedId = (selectedConversation?._id || selectedConversation?.id)?.toString();
+
+    const filtered = conversations.filter((convo) => {
+      const convoId = (convo._id || convo.id)?.toString();
+
+      if (activeFilter === 'Unread') {
+        const isUnread = (convo.unreadCount || 0) > 0;
+        const isCurrent = Boolean(selectedId && convoId === selectedId);
+        if (!isUnread && !isCurrent) return false;
+      } else if (activeFilter === 'Groups') {
+        if (!convo.isGroup) return false;
+      }
+
+      if (query) {
+        return getChatName(convo, myId).toLowerCase().includes(query);
+      }
+      return true;
+    });
 
     const pinned = filtered.filter((convo) => convo.isPinned);
     const unpinned = filtered.filter((convo) => !convo.isPinned);
     return [...pinned, ...unpinned];
-  }, [conversations, myId, searchTerm]);
+  }, [conversations, myId, searchTerm, activeFilter, selectedConversation]);
 
   // format last message preview text
   const getPreviewText = (convo) => {
@@ -107,7 +148,7 @@ function Sidebar({
 
     const senderId = (last.sender?._id || last.sender)?.toString();
     const isMine = Boolean(myId && senderId === myId.toString());
-    const body = last.isDeleted ? 'This message was deleted' : last.text || '';
+    const body = last.isDeleted ? 'This message was deleted' : getAttachmentPreview(last);
 
     if (isMine) return `You: ${body}`;
     if (convo.isGroup && last.sender?.name) {
@@ -131,7 +172,9 @@ function Sidebar({
           <div className="sidebar-logo-wrap">
             <img src="/logo.webp" alt="Chat App" className="sidebar-logo" />
           </div>
-          <h1 className="sidebar-title">Chats</h1>
+          <h1 className="sidebar-title">
+            Ech<span className="sidebar-title-accent">ō</span> Chat
+          </h1>
         </div>
 
         <div className="sidebar-top-actions">
@@ -161,9 +204,11 @@ function Sidebar({
         <div className="sidebar-search-box">
           <Search size={15} strokeWidth={1.75} className="sidebar-search-icon" />
           <input
+            ref={searchInputRef}
             type="text"
             className="sidebar-search-input"
-            placeholder="Search conversations..."
+            placeholder="Search chats... (Ctrl+K)"
+            title="Search conversations (Ctrl+K)"
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
             aria-label="Search conversations"
@@ -181,14 +226,75 @@ function Sidebar({
         </div>
       </div>
 
+      {/* Filter Pills */}
+      <div className="sidebar-filter-row" role="tablist" aria-label="Chat filters">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeFilter === 'All'}
+          className={`sidebar-filter-pill ${activeFilter === 'All' ? 'is-active' : ''}`}
+          onClick={() => setActiveFilter('All')}
+        >
+          All
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeFilter === 'Unread'}
+          className={`sidebar-filter-pill ${activeFilter === 'Unread' ? 'is-active' : ''}`}
+          onClick={() => setActiveFilter('Unread')}
+        >
+          <span>Unread</span>
+          {unreadChatCount > 0 && (
+            <span className="sidebar-filter-count">{unreadChatCount}</span>
+          )}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeFilter === 'Groups'}
+          className={`sidebar-filter-pill ${activeFilter === 'Groups' ? 'is-active' : ''}`}
+          onClick={() => setActiveFilter('Groups')}
+        >
+          Groups
+        </button>
+      </div>
+
       {/* Conversation List */}
-      <div className="sidebar-chat-list">
-        {sortedConversations.length === 0 ? (
+      <div className="sidebar-chat-list" ref={chatListRef}>
+        {conversationsLoading && conversations.length === 0 ? (
+          <div className="sidebar-skeleton-list" aria-label="Loading conversations">
+            {[0, 1, 2, 3, 4, 5].map((idx) => (
+              <div key={idx} className="sidebar-skeleton-item">
+                <span className="sidebar-skeleton-avatar skeleton-shimmer" />
+                <div className="sidebar-skeleton-lines">
+                  <span className="sidebar-skeleton-line sidebar-skeleton-name skeleton-shimmer" />
+                  <span className="sidebar-skeleton-line sidebar-skeleton-preview skeleton-shimmer" />
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : sortedConversations.length === 0 ? (
           <div className="sidebar-empty-state">
             <MessageCircle size={26} strokeWidth={1.75} className="sidebar-empty-icon" />
             <p className="sidebar-empty-text">
-              {searchTerm ? 'No chats match your search' : 'No conversations yet'}
+              {activeFilter === 'Unread'
+                ? 'No unread chats'
+                : activeFilter === 'Groups'
+                  ? 'You are not in any groups yet'
+                  : searchTerm.trim()
+                    ? 'No chats found'
+                    : 'No messages yet'}
             </p>
+            {activeFilter !== 'All' && (
+              <button
+                type="button"
+                className="sidebar-filter-reset-btn"
+                onClick={() => setActiveFilter('All')}
+              >
+                Show all chats
+              </button>
+            )}
           </div>
         ) : (
           sortedConversations.map((convo) => {
@@ -200,7 +306,7 @@ function Sidebar({
             const otherUser = !convo.isGroup ? getOtherMember(convo, myId) : null;
             const isOtherOnline = Boolean(
               otherUser &&
-                onlineUserIds?.some((id) => id?.toString() === otherUser._id?.toString())
+              onlineUserIds?.some((id) => id?.toString() === otherUser._id?.toString())
             );
             const chatName = getChatName(convo, myId);
             const avatarName = getChatAvatarName(convo, myId);
@@ -217,6 +323,13 @@ function Sidebar({
                 key={convoId}
                 className={`sidebar-chat-item ${isSelected ? 'selected' : ''} ${isMenuOpen ? 'menu-open' : ''}`}
                 onClick={() => onSelectConversation(convo)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const x = Math.min(e.clientX, window.innerWidth - 172);
+                  const y = Math.min(e.clientY, window.innerHeight - 104);
+                  setRowMenu({ convoId, mode: 'context', x, y });
+                }}
                 role="button"
                 tabIndex={0}
                 onKeyDown={(e) => {
@@ -257,8 +370,10 @@ function Sidebar({
                         aria-label="Chat options"
                         onClick={(e) => {
                           e.stopPropagation();
-                          setOpenRowMenuId((prev) =>
-                            prev === convoId ? null : convoId
+                          setRowMenu((prev) =>
+                            prev?.convoId === convoId && prev?.mode === 'button'
+                              ? null
+                              : { convoId, mode: 'button', x: 0, y: 0 }
                           );
                         }}
                       >
@@ -296,14 +411,19 @@ function Sidebar({
 
                 {isMenuOpen && (
                   <div
-                    className="sidebar-row-dropdown"
+                    className={`sidebar-row-dropdown ${rowMenu.mode === 'context' ? 'is-context' : ''}`}
+                    style={
+                      rowMenu.mode === 'context'
+                        ? { left: `${rowMenu.x}px`, top: `${rowMenu.y}px` }
+                        : undefined
+                    }
                     onClick={(e) => e.stopPropagation()}
                   >
                     <button
                       type="button"
                       className="sidebar-row-dropdown-item"
                       onClick={() => {
-                        setOpenRowMenuId(null);
+                        setRowMenu(null);
                         onTogglePin?.(convo);
                       }}
                     >
@@ -314,7 +434,7 @@ function Sidebar({
                       type="button"
                       className="sidebar-row-dropdown-item"
                       onClick={() => {
-                        setOpenRowMenuId(null);
+                        setRowMenu(null);
                         onToggleMute?.(convo);
                       }}
                     >
@@ -367,6 +487,28 @@ function Sidebar({
             className={`sidebar-footer-chevron ${dropdownOpen ? 'rotated' : ''}`}
           />
         </button>
+
+        {onChangeTheme && (
+          <button
+            type="button"
+            className="sidebar-sound-btn"
+            onClick={() =>
+              onChangeTheme(resolveTheme(theme) === 'light' ? 'dark' : 'light')
+            }
+            title={
+              resolveTheme(theme) === 'light'
+                ? 'Switch to dark theme'
+                : 'Switch to light theme'
+            }
+            aria-label="Toggle theme"
+          >
+            {resolveTheme(theme) === 'light' ? (
+              <Moon size={17} strokeWidth={1.75} />
+            ) : (
+              <Sun size={17} strokeWidth={1.75} />
+            )}
+          </button>
+        )}
 
         <button
           type="button"
