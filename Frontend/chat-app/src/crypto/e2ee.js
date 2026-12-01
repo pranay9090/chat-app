@@ -189,9 +189,9 @@ export const importPublicKey = async (jwk) => {
 };
 
 /**
- * Persists a user's private key in IndexedDB keyed by userId.
+ * Persists a user's private key (and optional public JWK) in IndexedDB keyed by userId.
  */
-export const savePrivateKey = async (userId, privateKey) => {
+export const savePrivateKey = async (userId, privateKey, publicKey = null) => {
   const normalizedId = normalizeUserId(userId);
   if (!normalizedId) {
     throw new Error('Valid userId is required to save private key');
@@ -204,19 +204,24 @@ export const savePrivateKey = async (userId, privateKey) => {
     store.put({
       userId: normalizedId,
       privateKey,
+      ...(publicKey ? { publicKey } : {}),
       updatedAt: Date.now(),
     })
   );
+};
+
+const getKeyRecord = async (userId) => {
+  const normalizedId = normalizeUserId(userId);
+  if (!normalizedId) return null;
+
+  return (await runStoreOperation('readonly', (store) => store.get(normalizedId))) || null;
 };
 
 /**
  * Retrieves a user's private key from IndexedDB, or null if not found.
  */
 export const getPrivateKey = async (userId) => {
-  const normalizedId = normalizeUserId(userId);
-  if (!normalizedId) return null;
-
-  const record = await runStoreOperation('readonly', (store) => store.get(normalizedId));
+  const record = await getKeyRecord(userId);
   return record?.privateKey || null;
 };
 
@@ -256,9 +261,21 @@ const deletePrivateKey = async (userId) => {
   await runStoreOperation('readwrite', (store) => store.delete(normalizedId));
 };
 
+const uploadPublicJwk = async (publicJwk, options = {}) => {
+  if (typeof options.uploadPublicKey === 'function') {
+    await options.uploadPublicKey(publicJwk);
+  } else {
+    const { default: api } = await import('../api/api.js');
+    await api.put('/users/public-key', { publicKey: publicJwk });
+  }
+};
+
+const isMatchingPublicJwk = (a, b) =>
+  Boolean(a && b && a.kty === b.kty && a.crv === b.crv && a.x === b.x && a.y === b.y);
+
 /**
  * Ensures the authenticated user has an E2EE key pair stored locally and
- * their public key uploaded to the server. Safe against concurrent calls.
+ * their public key on the server matches the local key. Safe against concurrent calls.
  */
 export const ensureUserKeys = async (userId, options = {}) => {
   const normalizedId = normalizeUserId(userId);
@@ -271,24 +288,41 @@ export const ensureUserKeys = async (userId, options = {}) => {
   }
 
   const task = (async () => {
-    const exists = await hasPrivateKey(normalizedId);
-    if (exists) {
+    const existingRecord = await getKeyRecord(normalizedId);
+    if (existingRecord?.privateKey) {
+      const shouldCheckServer =
+        !options.skipServerSync &&
+        Boolean(existingRecord.publicKey) &&
+        (typeof options.fetchPublicKey === 'function' ||
+          typeof options.uploadPublicKey !== 'function');
+
+      if (shouldCheckServer) {
+        try {
+          const serverRecord = await getRecipientPublicKey(normalizedId, {
+            ...options,
+            forceRefresh: true,
+          });
+          if (!isMatchingPublicJwk(serverRecord?.publicKey, existingRecord.publicKey)) {
+            await uploadPublicJwk(existingRecord.publicKey, options);
+            invalidatePeerKeyCache(normalizedId);
+            return { status: 'synced', publicKey: existingRecord.publicKey };
+          }
+        } catch {
+          // Keep existing local key intact if server sync check fails temporarily
+        }
+      }
+
       return { status: 'existing' };
     }
 
     const keyPair = await generateKeyPair();
     const publicJwk = await exportPublicKey(keyPair.publicKey);
 
-    await savePrivateKey(normalizedId, keyPair.privateKey);
+    await savePrivateKey(normalizedId, keyPair.privateKey, publicJwk);
     clearDerivedKeysForUser(normalizedId);
 
     try {
-      if (typeof options.uploadPublicKey === 'function') {
-        await options.uploadPublicKey(publicJwk);
-      } else {
-        const { default: api } = await import('../api/api.js');
-        await api.put('/users/public-key', { publicKey: publicJwk });
-      }
+      await uploadPublicJwk(publicJwk, options);
     } catch (uploadError) {
       await deletePrivateKey(normalizedId).catch(() => {});
       throw uploadError;
@@ -514,7 +548,7 @@ export const encryptMessageForPeer = async (myUserId, peerUserId, plaintext, opt
     return { isEncrypted: false };
   }
 
-  await ensureUserKeys(normalizedMe, options);
+  await ensureUserKeys(normalizedMe, { ...options, skipServerSync: true });
   const recipientRecord = await getRecipientPublicKey(normalizedPeer, options);
   if (!recipientRecord?.publicKey) {
     return { isEncrypted: false };

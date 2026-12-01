@@ -1,85 +1,161 @@
 .voice-message {
   display: flex;
-  flex-direction: column;
-  gap: 5px;
-  min-width: 260px;
-  max-width: 100%;
-}
-
-.voice-message-row {
-  display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
+  width: clamp(204px, 54vw, 272px);
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
 }
 
 .voice-play-btn {
   width: 36px;
   height: 36px;
-  border: none;
   border-radius: var(--radius-full);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
   flex-shrink: 0;
-  transition: opacity var(--ease-state), transform var(--ease-state);
+  transition:
+    background-color var(--ease-state),
+    border-color var(--ease-state),
+    color var(--ease-state),
+    box-shadow var(--ease-state),
+    transform var(--ease-state);
+}
+
+.voice-play-icon {
+  transform: translateX(1px);
 }
 
 .voice-play-btn:active:not(:disabled) {
-  transform: scale(0.95);
+  transform: scale(0.94);
 }
 
 .voice-play-btn:disabled {
-  opacity: 0.5;
+  opacity: 0.45;
   cursor: not-allowed;
 }
 
-.voice-message.is-mine .voice-play-btn {
-  background-color: var(--surface-2);
-  color: var(--text);
+.voice-play-btn:focus-visible,
+.voice-waveform:focus-visible,
+.voice-speed-pill:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
 }
 
+.voice-message.is-mine .voice-play-btn:focus-visible,
+.voice-message.is-mine .voice-waveform:focus-visible,
+.voice-message.is-mine .voice-speed-pill:focus-visible {
+  outline-color: var(--on-accent);
+}
+
+/* Sent: translucent luminous control integrated into the Indigo bubble */
+.voice-message.is-mine .voice-play-btn {
+  background-color: rgba(255, 255, 255, 0.2);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  color: var(--on-accent);
+}
+
+.voice-message.is-mine .voice-play-btn:hover:not(:disabled) {
+  background-color: rgba(255, 255, 255, 0.28);
+}
+
+.voice-message.is-mine.is-playing .voice-play-btn {
+  background-color: var(--on-accent);
+  border-color: var(--on-accent);
+  color: var(--accent);
+}
+
+/* Received: brand Indigo control integrated into neutral Zinc surface */
 .voice-message.is-other .voice-play-btn {
   background-color: var(--accent);
+  border: 1px solid var(--accent-border);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    0 2px 8px rgba(94, 106, 210, 0.24);
   color: var(--on-accent);
+}
+
+.voice-message.is-other .voice-play-btn:hover:not(:disabled) {
+  background-color: var(--accent-hover);
+}
+
+.voice-message.is-other.is-playing .voice-play-btn {
+  box-shadow:
+    0 0 0 3px var(--focus-ring),
+    inset 0 1px 0 rgba(255, 255, 255, 0.2);
+}
+
+.voice-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
 }
 
 .voice-waveform {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 2px;
-  height: 26px;
+  height: 24px;
+  width: 100%;
   cursor: pointer;
-  flex-shrink: 1;
-  min-width: 0;
+  border-radius: 4px;
   overflow: hidden;
 }
 
 .voice-wave-bar {
-  width: 3px;
-  border-radius: 2px;
-  background-color: var(--text-muted);
-  flex-shrink: 0;
+  flex: 1 1 0;
+  max-width: 3px;
+  min-width: 1.5px;
+  border-radius: var(--radius-full);
+  transition: background-color var(--ease-state), opacity var(--ease-state);
+}
+
+.voice-message.is-mine .voice-wave-bar {
+  background-color: rgba(255, 255, 255, 0.36);
 }
 
 .voice-message.is-mine .voice-wave-bar.is-played {
-  background-color: var(--text);
+  background-color: var(--on-accent);
+}
+
+.voice-message.is-mine .voice-waveform:hover .voice-wave-bar:not(.is-played) {
+  background-color: rgba(255, 255, 255, 0.54);
+}
+
+.voice-message.is-other .voice-wave-bar {
+  background-color: var(--border-strong);
 }
 
 .voice-message.is-other .voice-wave-bar.is-played {
   background-color: var(--accent-soft);
 }
 
-.voice-message.is-mine .voice-wave-bar:not(.is-played) {
-  opacity: 0.65;
+.voice-message.is-other .voice-waveform:hover .voice-wave-bar:not(.is-played) {
+  background-color: var(--text-muted);
+}
+
+.voice-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  line-height: 1;
 }
 
 .voice-time-text {
-  font-size: 11.5px;
+  font-size: 11px;
+  font-weight: 500;
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
   white-space: nowrap;
-  flex-shrink: 0;
 }
 
 .voice-message.is-mine .voice-time-text {
@@ -90,30 +166,52 @@
   color: var(--text-muted);
 }
 
-.voice-speed-row {
-  display: flex;
-  padding-left: 44px;
-}
-
 .voice-speed-pill {
-  background: transparent;
-  border: 1px solid var(--border);
   border-radius: var(--radius-full);
-  padding: 1px 7px;
-  font-size: 11px;
-  font-weight: 500;
+  padding: 1px 6px;
+  min-height: 17px;
+  font-size: 10.5px;
+  font-weight: 600;
   font-family: inherit;
-  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
   cursor: pointer;
-  line-height: 1.4;
-  transition: background-color var(--ease-state), color var(--ease-state);
+  flex-shrink: 0;
+  transition:
+    background-color var(--ease-state),
+    border-color var(--ease-state),
+    color var(--ease-state);
 }
 
 .voice-message.is-mine .voice-speed-pill {
-  border-color: rgba(255, 255, 255, 0.35);
-  color: rgba(255, 255, 255, 0.9);
+  background-color: rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  color: var(--on-accent);
 }
 
-.voice-speed-pill:hover {
-  background-color: rgba(255, 255, 255, 0.08);
+.voice-message.is-mine .voice-speed-pill:hover {
+  background-color: rgba(255, 255, 255, 0.26);
+}
+
+.voice-message.is-other .voice-speed-pill {
+  background-color: var(--surface-3);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+}
+
+.voice-message.is-other .voice-speed-pill:hover {
+  background-color: var(--surface-hover);
+  color: var(--text);
+}
+
+@media (max-width: 480px) {
+  .voice-message {
+    width: clamp(188px, 58vw, 240px);
+    gap: 8px;
+  }
+
+  .voice-play-btn {
+    width: 34px;
+    height: 34px;
+  }
 }

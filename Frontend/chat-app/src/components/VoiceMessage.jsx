@@ -7,6 +7,21 @@ import './VoiceMessage.css';
 let currentlyPlaying = null;
 
 const SPEEDS = [1, 1.5, 2];
+const BAR_COUNT = 36;
+
+// Map 40-sample waveform into BAR_COUNT organic heights (4..24px)
+const getWaveBarHeight = (bars, idx) => {
+  if (!bars) {
+    // Fallback organic curve when waveform metadata is absent
+    const wave = 0.5 + 0.35 * Math.sin(idx * 0.72) + 0.15 * Math.cos(idx * 1.45);
+    return Math.round(5 + wave * 15);
+  }
+  const srcIdx = Math.min(bars.length - 1, Math.floor((idx * bars.length) / BAR_COUNT));
+  const raw = Math.min(100, Math.max(0, Number(bars[srcIdx]) || 0));
+  // Add gentle organic variation to quiet floor bars while preserving real speech peaks
+  const floorLift = raw <= 12 ? (Math.sin(idx * 0.95) * 0.5 + 0.5) * 4 : 0;
+  return Math.min(24, Math.max(4, Math.round(4 + (raw / 100) * 19 + floorLift)));
+};
 
 // Audio bubble with flat play button, clickable waveform, time, and speed pill
 function VoiceMessage({ attachment, isMine }) {
@@ -148,44 +163,72 @@ function VoiceMessage({ attachment, isMine }) {
     }
   };
 
+  const handleWaveformKeyDown = (e) => {
+    const audio = audioRef.current;
+    if (!audio || canPlayError) return;
+    let nextTime = null;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+      nextTime = Math.min(duration, currentTime + 5);
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+      nextTime = Math.max(0, currentTime - 5);
+    } else if (e.key === 'Home') {
+      nextTime = 0;
+    } else if (e.key === 'End') {
+      nextTime = duration;
+    }
+    if (nextTime === null) return;
+    e.preventDefault();
+    e.stopPropagation();
+    audio.currentTime = nextTime;
+    setCurrentTime(nextTime);
+  };
+
   const bars =
     Array.isArray(attachment?.waveform) && attachment.waveform.length === 40
       ? attachment.waveform
       : null;
 
   const progressRatio = Math.min(1, Math.max(0, currentTime / duration));
-  const playedCount = Math.floor(progressRatio * 40);
+  const playedCount = Math.floor(progressRatio * BAR_COUNT);
+  const displayTime = canPlayError
+    ? "Can't play"
+    : isPlaying || currentTime > 0
+      ? formatDuration(currentTime)
+      : formatDuration(duration);
 
   return (
-    <div className={`voice-message ${isMine ? 'is-mine' : 'is-other'}`}>
-      <div className="voice-message-row">
-        <button
-          type="button"
-          className="voice-play-btn"
-          onClick={togglePlay}
-          disabled={canPlayError}
-          aria-label={isPlaying ? 'Pause voice message' : 'Play voice message'}
-        >
-          {isPlaying ? (
-            <Pause size={16} strokeWidth={2} fill="currentColor" />
-          ) : (
-            <Play size={16} strokeWidth={2} fill="currentColor" />
-          )}
-        </button>
+    <div
+      className={`voice-message ${isMine ? 'is-mine' : 'is-other'} ${isPlaying ? 'is-playing' : ''}`}
+    >
+      <button
+        type="button"
+        className="voice-play-btn"
+        onClick={togglePlay}
+        disabled={canPlayError}
+        aria-label={isPlaying ? 'Pause voice message' : 'Play voice message'}
+      >
+        {isPlaying ? (
+          <Pause size={15} strokeWidth={2.2} fill="currentColor" />
+        ) : (
+          <Play size={15} strokeWidth={2.2} fill="currentColor" className="voice-play-icon" />
+        )}
+      </button>
 
+      <div className="voice-body">
         <div
           className="voice-waveform"
           onClick={handleWaveformClick}
+          onKeyDown={handleWaveformKeyDown}
+          tabIndex={canPlayError ? -1 : 0}
           role="slider"
           aria-label="Audio playback progress"
           aria-valuemin={0}
           aria-valuemax={duration}
           aria-valuenow={Math.round(currentTime)}
+          aria-valuetext={`${displayTime} of ${formatDuration(duration)}`}
         >
-          {Array.from({ length: 40 }, (_, idx) => {
-            const height = bars
-              ? 4 + Math.round((Math.min(100, Math.max(0, bars[idx])) / 100) * 22)
-              : 12;
+          {Array.from({ length: BAR_COUNT }, (_, idx) => {
+            const height = getWaveBarHeight(bars, idx);
             const isPlayed = idx < playedCount;
             return (
               <span
@@ -197,24 +240,20 @@ function VoiceMessage({ attachment, isMine }) {
           })}
         </div>
 
-        <span className={`voice-time-text ${canPlayError ? 'is-error' : ''}`}>
-          {canPlayError
-            ? "Can't play"
-            : isPlaying || currentTime > 0
-              ? formatDuration(currentTime)
-              : formatDuration(duration)}
-        </span>
-      </div>
+        <div className="voice-meta-row">
+          <span className={`voice-time-text ${canPlayError ? 'is-error' : ''}`}>
+            {displayTime}
+          </span>
 
-      <div className="voice-speed-row">
-        <button
-          type="button"
-          className="voice-speed-pill"
-          onClick={handleCycleSpeed}
-          aria-label="Playback speed"
-        >
-          {speed}x
-        </button>
+          <button
+            type="button"
+            className="voice-speed-pill"
+            onClick={handleCycleSpeed}
+            aria-label={`Playback speed ${speed}x`}
+          >
+            {speed}x
+          </button>
+        </div>
       </div>
     </div>
   );

@@ -650,3 +650,48 @@ test('Phase 4 key lifecycle: peer key rotation invalidates caches, cleared Index
   assert.equal(await hasLocalEncryptionKey('alice-p4'), false);
   globalThis.indexedDB = prevIdb;
 });
+
+test('ensureUserKeys stores publicKey alongside privateKey and re-uploads local publicKey when server differs', async () => {
+  globalThis.indexedDB = createIndexedDBMock();
+  clearE2eeMemoryCaches();
+
+  const serverKeys = new Map();
+  let uploadCount = 0;
+
+  const uploadPublicKey = async (jwk) => {
+    uploadCount += 1;
+    serverKeys.set('sync-user', {
+      userId: 'sync-user',
+      publicKey: jwk,
+      keyUpdatedAt: `t-${uploadCount}`,
+    });
+  };
+  const fetchPublicKey = async (userId) =>
+    serverKeys.get(userId) || { userId, publicKey: null, keyUpdatedAt: null };
+
+  // Initial setup creates keypair and uploads public key
+  const created = await ensureUserKeys('sync-user', { uploadPublicKey, fetchPublicKey });
+  assert.equal(created.status, 'created');
+  assert.equal(uploadCount, 1);
+
+  // When server already matches local public key, no duplicate upload occurs
+  const existing = await ensureUserKeys('sync-user', { uploadPublicKey, fetchPublicKey });
+  assert.equal(existing.status, 'existing');
+  assert.equal(uploadCount, 1);
+
+  // Simulate another browser/incognito overwriting server public key
+  const otherPair = await generateKeyPair();
+  const otherJwk = await exportPublicKey(otherPair.publicKey);
+  serverKeys.set('sync-user', {
+    userId: 'sync-user',
+    publicKey: otherJwk,
+    keyUpdatedAt: 't-incognito',
+  });
+
+  // Returning browser detects mismatch and re-uploads its own local public key
+  const synced = await ensureUserKeys('sync-user', { uploadPublicKey, fetchPublicKey });
+  assert.equal(synced.status, 'synced');
+  assert.equal(uploadCount, 2);
+  assert.equal(serverKeys.get('sync-user').publicKey.x, created.publicKey.x);
+  assert.equal(serverKeys.get('sync-user').publicKey.y, created.publicKey.y);
+});

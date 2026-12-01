@@ -521,12 +521,12 @@ function ChatWindow({
         serverMatches = isGroup
           ? raw
           : raw.filter(
-              (m) =>
-                !m.isEncrypted &&
-                typeof m.text === 'string' &&
-                m.text.length > 0 &&
-                !localIds.has((m._id || m.id)?.toString())
-            );
+            (m) =>
+              !m.isEncrypted &&
+              typeof m.text === 'string' &&
+              m.text.length > 0 &&
+              !localIds.has((m._id || m.id)?.toString())
+          );
       } catch (error) {
         if (isGroup) {
           console.error('Failed to search messages:', error);
@@ -537,8 +537,8 @@ function ChatWindow({
       const combined = isGroup
         ? serverMatches
         : [...localMatches, ...serverMatches].sort(
-            (a, b) => new Date(b.createdAt) - new Date(a.createdAt)
-          );
+          (a, b) => new Date(b.createdAt) - new Date(a.createdAt)
+        );
       setSearchResults(combined);
       setActiveSearchIndex(0);
       setSearchResultsOpen(true);
@@ -841,8 +841,8 @@ function ChatWindow({
     const peer =
       !isGroup && myId
         ? (selectedConversation?.members || []).find(
-            (m) => (m?._id || m)?.toString() !== myId.toString()
-          )
+          (m) => (m?._id || m)?.toString() !== myId.toString()
+        )
         : null;
     const peerId = (peer?._id || peer)?.toString();
 
@@ -1299,8 +1299,8 @@ function ChatWindow({
 
                 const memberObj = isGroupOther
                   ? (selectedConversation.members || []).find(
-                      (m) => (m?._id || m)?.toString() === senderIdStr
-                    )
+                    (m) => (m?._id || m)?.toString() === senderIdStr
+                  )
                   : null;
                 const hasCopyableText = Boolean(
                   message.text && message.text.trim() && !message.decryptionFailed
@@ -1477,8 +1477,8 @@ function ChatWindow({
                                 style={
                                   message.attachment.width && message.attachment.height
                                     ? {
-                                        aspectRatio: `${message.attachment.width} / ${message.attachment.height}`,
-                                      }
+                                      aspectRatio: `${message.attachment.width} / ${message.attachment.height}`,
+                                    }
                                     : undefined
                                 }
                                 onClick={(e) => {
@@ -1748,41 +1748,41 @@ function ChatWindow({
 
                       {((isGroupOther ? isLastInRun : isLastInGroup) ||
                         (!message.isDeleted && !isTempPending && message.isStarred)) && (
-                        <span className="message-timestamp">
-                          {formatMessageTime(message.createdAt)}
-                          {!message.isDeleted && !isTempPending && message.isStarred && (
-                            <span className="message-star-tag" title="Starred" aria-label="Starred">
-                              <Star size={11} strokeWidth={1.75} fill="currentColor" />
-                            </span>
-                          )}
-                          {!message.isDeleted && message.edited && (
-                            <span className="message-edited-tag">edited</span>
-                          )}
-                          {isMe && !message.isDeleted && !isFailed && (
-                            isSending ? (
-                              <span
-                                className="delivery-tick"
-                                aria-label="Sending"
-                                title="Sending"
-                              >
-                                <Clock size={12} strokeWidth={1.75} />
+                          <span className="message-timestamp">
+                            {formatMessageTime(message.createdAt)}
+                            {!message.isDeleted && !isTempPending && message.isStarred && (
+                              <span className="message-star-tag" title="Starred" aria-label="Starred">
+                                <Star size={11} strokeWidth={1.75} fill="currentColor" />
                               </span>
-                            ) : (
-                              <span
-                                className={`delivery-tick ${isReadByAll ? 'read-all' : isDeliveredToAll ? 'delivered-all' : ''}`}
-                                aria-label={isReadByAll ? 'Read' : isDeliveredToAll ? 'Delivered' : 'Sent'}
-                                title={isReadByAll ? 'Read' : isDeliveredToAll ? 'Delivered' : 'Sent'}
-                              >
-                                {isReadByAll || isDeliveredToAll ? (
-                                  <CheckCheck size={14} strokeWidth={1.75} />
-                                ) : (
-                                  <Check size={14} strokeWidth={1.75} />
-                                )}
-                              </span>
-                            )
-                          )}
-                        </span>
-                      )}
+                            )}
+                            {!message.isDeleted && message.edited && (
+                              <span className="message-edited-tag">edited</span>
+                            )}
+                            {isMe && !message.isDeleted && !isFailed && (
+                              isSending ? (
+                                <span
+                                  className="delivery-tick"
+                                  aria-label="Sending"
+                                  title="Sending"
+                                >
+                                  <Clock size={12} strokeWidth={1.75} />
+                                </span>
+                              ) : (
+                                <span
+                                  className={`delivery-tick ${isReadByAll ? 'read-all' : isDeliveredToAll ? 'delivered-all' : ''}`}
+                                  aria-label={isReadByAll ? 'Read' : isDeliveredToAll ? 'Delivered' : 'Sent'}
+                                  title={isReadByAll ? 'Read' : isDeliveredToAll ? 'Delivered' : 'Sent'}
+                                >
+                                  {isReadByAll || isDeliveredToAll ? (
+                                    <CheckCheck size={14} strokeWidth={1.75} />
+                                  ) : (
+                                    <Check size={14} strokeWidth={1.75} />
+                                  )}
+                                </span>
+                              )
+                            )}
+                          </span>
+                        )}
                     </div>
                   </Fragment>
                 );
@@ -1792,8 +1792,8 @@ function ChatWindow({
               {typingUser && (() => {
                 const typingMember = selectedConversation.isGroup
                   ? (selectedConversation.members || []).find(
-                      (m) => m?.name === typingUser
-                    )
+                    (m) => m?.name === typingUser
+                  )
                   : null;
                 const typingColor = getSenderColor(
                   (typingMember?._id || typingUser)?.toString()
@@ -1880,283 +1880,283 @@ function ChatWindow({
         </div>
       ) : (
         <footer className="chatwindow-input-bar">
-        <div className="composer-shell">
-          {(editingMessage || replyingTo) && (
-            <div className="reply-edit-bar">
-              <div className="reply-edit-content">
-                <span className="reply-edit-label">
-                  {editingMessage
-                    ? 'Editing message'
-                    : (replyingTo.sender?._id || replyingTo.sender)?.toString() ===
+          <div className="composer-shell">
+            {(editingMessage || replyingTo) && (
+              <div className="reply-edit-bar">
+                <div className="reply-edit-content">
+                  <span className="reply-edit-label">
+                    {editingMessage
+                      ? 'Editing message'
+                      : (replyingTo.sender?._id || replyingTo.sender)?.toString() ===
                         currentUser?._id?.toString()
-                      ? 'Replying to You'
-                      : `Replying to ${replyingTo.sender?.name || 'Member'}`}
-                </span>
-                <span className="reply-edit-text">
-                  {editingMessage
-                    ? editingMessage.text
-                    : replyingTo.isDeleted
-                      ? 'This message was deleted'
-                      : getAttachmentPreview(replyingTo)}
-                </span>
+                        ? 'Replying to You'
+                        : `Replying to ${replyingTo.sender?.name || 'Member'}`}
+                  </span>
+                  <span className="reply-edit-text">
+                    {editingMessage
+                      ? editingMessage.text
+                      : replyingTo.isDeleted
+                        ? 'This message was deleted'
+                        : getAttachmentPreview(replyingTo)}
+                  </span>
+                </div>
+                {!editingMessage &&
+                  !replyingTo.isDeleted &&
+                  replyingTo.attachment?.kind === 'image' && (
+                    <img
+                      src={replyingTo.attachment.url}
+                      alt=""
+                      className="reply-bar-thumb"
+                    />
+                  )}
+                <button
+                  type="button"
+                  className="reply-edit-cancel-btn"
+                  onClick={() => {
+                    if (editingMessage) {
+                      setEditingMessage(null);
+                      setInputText('');
+                      if (inputRef.current) inputRef.current.style.height = 'auto';
+                    } else {
+                      setReplyingTo(null);
+                    }
+                  }}
+                  aria-label="Cancel"
+                >
+                  <X size={16} strokeWidth={1.75} />
+                </button>
               </div>
-              {!editingMessage &&
-                !replyingTo.isDeleted &&
-                replyingTo.attachment?.kind === 'image' && (
-                  <img
-                    src={replyingTo.attachment.url}
-                    alt=""
-                    className="reply-bar-thumb"
-                  />
-                )}
-              <button
-                type="button"
-                className="reply-edit-cancel-btn"
-                onClick={() => {
-                  if (editingMessage) {
-                    setEditingMessage(null);
-                    setInputText('');
-                    if (inputRef.current) inputRef.current.style.height = 'auto';
-                  } else {
-                    setReplyingTo(null);
-                  }
-                }}
-                aria-label="Cancel"
-              >
-                <X size={16} strokeWidth={1.75} />
-              </button>
-            </div>
-          )}
+            )}
 
-          <form className="message-input-form" onSubmit={handleSubmit}>
-            {isRecording || voiceStatus === 'uploading' || voiceStatus === 'failed' ? (
-              <VoiceRecorderBar
-                status={isRecording ? 'recording' : voiceStatus}
-                seconds={recordSeconds}
-                levels={recordLevels}
-                uploadProgress={voiceProgress}
-                onCancel={cancelRecording}
-                onSend={handleSendRecording}
-                onRetry={() => uploadAndSendVoice(pendingVoice)}
-                onDiscard={() => {
-                  setPendingVoice(null);
-                  setVoiceStatus(null);
-                  setVoiceProgress(0);
-                }}
-              />
-            ) : (
-              <div className="message-input-wrapper">
-                {emojiPickerOpen && (() => {
-                  const emojiQuery = emojiSearch.trim().toLowerCase();
-                  const filteredCategoryEmojis = emojiQuery
-                    ? EMOJI_CATEGORIES.flatMap((cat) =>
+            <form className="message-input-form" onSubmit={handleSubmit}>
+              {isRecording || voiceStatus === 'uploading' || voiceStatus === 'failed' ? (
+                <VoiceRecorderBar
+                  status={isRecording ? 'recording' : voiceStatus}
+                  seconds={recordSeconds}
+                  levels={recordLevels}
+                  uploadProgress={voiceProgress}
+                  onCancel={cancelRecording}
+                  onSend={handleSendRecording}
+                  onRetry={() => uploadAndSendVoice(pendingVoice)}
+                  onDiscard={() => {
+                    setPendingVoice(null);
+                    setVoiceStatus(null);
+                    setVoiceProgress(0);
+                  }}
+                />
+              ) : (
+                <div className="message-input-wrapper">
+                  {emojiPickerOpen && (() => {
+                    const emojiQuery = emojiSearch.trim().toLowerCase();
+                    const filteredCategoryEmojis = emojiQuery
+                      ? EMOJI_CATEGORIES.flatMap((cat) =>
                         cat.items
                           .filter((item) => item.keywords.includes(emojiQuery))
                           .map((item) => item.emoji)
                       )
-                    : activeEmojiCategory === 'recent'
-                      ? recentEmojis
-                      : EMOJI_CATEGORIES.find((c) => c.id === activeEmojiCategory)?.items.map(
+                      : activeEmojiCategory === 'recent'
+                        ? recentEmojis
+                        : EMOJI_CATEGORIES.find((c) => c.id === activeEmojiCategory)?.items.map(
                           (item) => item.emoji
                         ) || [];
 
-                  const categoryTabs = [
-                    ...(recentEmojis.length > 0
-                      ? [{ id: 'recent', label: 'Recent', Icon: Clock }]
-                      : []),
-                    { id: 'smileys', label: 'Smileys', Icon: Smile },
-                    { id: 'gestures', label: 'Gestures', Icon: Hand },
-                    { id: 'hearts', label: 'Hearts', Icon: Heart },
-                    { id: 'fun', label: 'Fun', Icon: Coffee },
-                  ];
+                    const categoryTabs = [
+                      ...(recentEmojis.length > 0
+                        ? [{ id: 'recent', label: 'Recent', Icon: Clock }]
+                        : []),
+                      { id: 'smileys', label: 'Smileys', Icon: Smile },
+                      { id: 'gestures', label: 'Gestures', Icon: Hand },
+                      { id: 'hearts', label: 'Hearts', Icon: Heart },
+                      { id: 'fun', label: 'Fun', Icon: Coffee },
+                    ];
 
-                  return (
-                    <div
-                      className="emoji-picker-popup"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <div className="emoji-picker-search-wrap">
-                        <Search size={13} strokeWidth={1.75} className="emoji-search-icon" />
-                        <input
-                          type="text"
-                          className="emoji-picker-search"
-                          placeholder="Search emoji..."
-                          value={emojiSearch}
-                          onChange={(e) => setEmojiSearch(e.target.value)}
-                        />
-                      </div>
-
-                      {!emojiQuery && (
-                        <div className="emoji-category-tabs" role="tablist" aria-label="Emoji categories">
-                          {categoryTabs.map(({ id, label, Icon }) => (
-                            <button
-                              key={id}
-                              type="button"
-                              role="tab"
-                              aria-selected={activeEmojiCategory === id}
-                              className={`emoji-category-tab ${activeEmojiCategory === id ? 'is-active' : ''}`}
-                              onClick={() => setActiveEmojiCategory(id)}
-                              title={label}
-                              aria-label={label}
-                            >
-                              <Icon size={14} strokeWidth={1.75} />
-                            </button>
-                          ))}
+                    return (
+                      <div
+                        className="emoji-picker-popup"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <div className="emoji-picker-search-wrap">
+                          <Search size={13} strokeWidth={1.75} className="emoji-search-icon" />
+                          <input
+                            type="text"
+                            className="emoji-picker-search"
+                            placeholder="Search emoji..."
+                            value={emojiSearch}
+                            onChange={(e) => setEmojiSearch(e.target.value)}
+                          />
                         </div>
-                      )}
 
-                      <div className="emoji-picker-grid">
-                        {filteredCategoryEmojis.length === 0 ? (
-                          <div className="emoji-picker-empty">No emojis found</div>
-                        ) : (
-                          filteredCategoryEmojis.map((emoji) => (
-                            <button
-                              key={emoji}
-                              type="button"
-                              className="emoji-picker-item"
-                              onClick={() => {
-                                recordRecentEmoji(emoji);
-                                setInputText((prev) => {
-                                  const next = prev + emoji;
-                                  if (!editingMessage && selectedConversation?._id) {
-                                    setDraft(selectedConversation._id, next);
-                                  }
-                                  return next;
-                                });
-                                requestAnimationFrame(() => {
-                                  resizeComposer();
-                                  inputRef.current?.focus();
-                                });
-                              }}
-                            >
-                              {emoji}
-                            </button>
-                          ))
+                        {!emojiQuery && (
+                          <div className="emoji-category-tabs" role="tablist" aria-label="Emoji categories">
+                            {categoryTabs.map(({ id, label, Icon }) => (
+                              <button
+                                key={id}
+                                type="button"
+                                role="tab"
+                                aria-selected={activeEmojiCategory === id}
+                                className={`emoji-category-tab ${activeEmojiCategory === id ? 'is-active' : ''}`}
+                                onClick={() => setActiveEmojiCategory(id)}
+                                title={label}
+                                aria-label={label}
+                              >
+                                <Icon size={14} strokeWidth={1.75} />
+                              </button>
+                            ))}
+                          </div>
                         )}
+
+                        <div className="emoji-picker-grid">
+                          {filteredCategoryEmojis.length === 0 ? (
+                            <div className="emoji-picker-empty">No emojis found</div>
+                          ) : (
+                            filteredCategoryEmojis.map((emoji) => (
+                              <button
+                                key={emoji}
+                                type="button"
+                                className="emoji-picker-item"
+                                onClick={() => {
+                                  recordRecentEmoji(emoji);
+                                  setInputText((prev) => {
+                                    const next = prev + emoji;
+                                    if (!editingMessage && selectedConversation?._id) {
+                                      setDraft(selectedConversation._id, next);
+                                    }
+                                    return next;
+                                  });
+                                  requestAnimationFrame(() => {
+                                    resizeComposer();
+                                    inputRef.current?.focus();
+                                  });
+                                }}
+                              >
+                                {emoji}
+                              </button>
+                            ))
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  );
-                })()}
+                    );
+                  })()}
 
-                <button
-                  type="button"
-                  className={`emoji-picker-btn ${emojiPickerOpen ? 'is-active' : ''}`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setAttachMenuOpen(false);
-                    setEmojiPickerOpen((prev) => !prev);
-                  }}
-                  title="Emoji"
-                  aria-label="Emoji picker"
-                >
-                  <Smile size={19} strokeWidth={1.75} />
-                </button>
-
-                <button
-                  type="button"
-                  className={`attach-picker-btn ${attachMenuOpen ? 'is-active' : ''}`}
-                  disabled={Boolean(editingMessage)}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setEmojiPickerOpen(false);
-                    setAttachMenuOpen((prev) => !prev);
-                  }}
-                  title="Attach photo or document"
-                  aria-label="Attach file"
-                >
-                  <Paperclip size={18} strokeWidth={1.75} />
-                </button>
-
-                {attachMenuOpen && (
-                  <div
-                    className="attach-menu-popup"
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    <button
-                      type="button"
-                      className="attach-menu-item"
-                      onClick={() => {
-                        setAttachMenuOpen(false);
-                        photoInputRef.current?.click();
-                      }}
-                    >
-                      <ImageIcon size={15} strokeWidth={1.75} />
-                      <span>Photo</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="attach-menu-item"
-                      onClick={() => {
-                        setAttachMenuOpen(false);
-                        docInputRef.current?.click();
-                      }}
-                    >
-                      <FileText size={15} strokeWidth={1.75} />
-                      <span>Document</span>
-                    </button>
-                  </div>
-                )}
-
-                <input
-                  ref={photoInputRef}
-                  type="file"
-                  accept="image/jpeg,image/png,image/webp,image/gif"
-                  hidden
-                  onChange={(e) => {
-                    const chosen = e.target.files?.[0];
-                    e.target.value = '';
-                    handleChosenFile(chosen);
-                  }}
-                />
-                <input
-                  ref={docInputRef}
-                  type="file"
-                  accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv,.zip"
-                  hidden
-                  onChange={(e) => {
-                    const chosen = e.target.files?.[0];
-                    e.target.value = '';
-                    handleChosenFile(chosen);
-                  }}
-                />
-
-                <textarea
-                  ref={inputRef}
-                  rows={1}
-                  maxLength={4000}
-                  className="message-text-input"
-                  placeholder="Type a message..."
-                  value={inputText}
-                  onChange={handleInputChange}
-                  onKeyDown={handleComposerKeyDown}
-                  onPaste={handleComposerPaste}
-                />
-
-                {!inputText.trim() && !editingMessage && typeof MediaRecorder !== 'undefined' ? (
                   <button
                     type="button"
-                    className="message-send-btn"
-                    onClick={handleStartRecording}
-                    title="Record voice message"
-                    aria-label="Record voice message"
+                    className={`emoji-picker-btn ${emojiPickerOpen ? 'is-active' : ''}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setAttachMenuOpen(false);
+                      setEmojiPickerOpen((prev) => !prev);
+                    }}
+                    title="Emoji"
+                    aria-label="Emoji picker"
                   >
-                    <Mic size={17} strokeWidth={1.75} />
+                    <Smile size={19} strokeWidth={1.75} />
                   </button>
-                ) : (
+
                   <button
-                    type="submit"
-                    className="message-send-btn"
-                    disabled={!inputText.trim()}
-                    aria-label="Send message"
+                    type="button"
+                    className={`attach-picker-btn ${attachMenuOpen ? 'is-active' : ''}`}
+                    disabled={Boolean(editingMessage)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setEmojiPickerOpen(false);
+                      setAttachMenuOpen((prev) => !prev);
+                    }}
+                    title="Attach photo or document"
+                    aria-label="Attach file"
                   >
-                    <Send size={17} strokeWidth={1.75} />
+                    <Paperclip size={18} strokeWidth={1.75} />
                   </button>
-                )}
-              </div>
-            )}
-          </form>
-        </div>
-      </footer>
+
+                  {attachMenuOpen && (
+                    <div
+                      className="attach-menu-popup"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <button
+                        type="button"
+                        className="attach-menu-item"
+                        onClick={() => {
+                          setAttachMenuOpen(false);
+                          photoInputRef.current?.click();
+                        }}
+                      >
+                        <ImageIcon size={15} strokeWidth={1.75} />
+                        <span>Photo</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="attach-menu-item"
+                        onClick={() => {
+                          setAttachMenuOpen(false);
+                          docInputRef.current?.click();
+                        }}
+                      >
+                        <FileText size={15} strokeWidth={1.75} />
+                        <span>Document</span>
+                      </button>
+                    </div>
+                  )}
+
+                  <input
+                    ref={photoInputRef}
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp,image/gif"
+                    hidden
+                    onChange={(e) => {
+                      const chosen = e.target.files?.[0];
+                      e.target.value = '';
+                      handleChosenFile(chosen);
+                    }}
+                  />
+                  <input
+                    ref={docInputRef}
+                    type="file"
+                    accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv,.zip"
+                    hidden
+                    onChange={(e) => {
+                      const chosen = e.target.files?.[0];
+                      e.target.value = '';
+                      handleChosenFile(chosen);
+                    }}
+                  />
+
+                  <textarea
+                    ref={inputRef}
+                    rows={1}
+                    maxLength={4000}
+                    className="message-text-input"
+                    placeholder="ge..."
+                    value={inputText}
+                    onChange={handleInputChange}
+                    onKeyDown={handleComposerKeyDown}
+                    onPaste={handleComposerPaste}
+                  />
+
+                  {!inputText.trim() && !editingMessage && typeof MediaRecorder !== 'undefined' ? (
+                    <button
+                      type="button"
+                      className="message-send-btn"
+                      onClick={handleStartRecording}
+                      title="Record voice message"
+                      aria-label="Record voice message"
+                    >
+                      <Mic size={17} strokeWidth={1.75} />
+                    </button>
+                  ) : (
+                    <button
+                      type="submit"
+                      className="message-send-btn"
+                      disabled={!inputText.trim()}
+                      aria-label="Send message"
+                    >
+                      <Send size={17} strokeWidth={1.75} />
+                    </button>
+                  )}
+                </div>
+              )}
+            </form>
+          </div>
+        </footer>
       )}
 
       {/* Delete Chat Confirmation Modal */}

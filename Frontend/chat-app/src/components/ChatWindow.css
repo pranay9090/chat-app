@@ -713,9 +713,15 @@
   opacity: 0.72;
 }
 
-/* Image & File Attachment Bubbles */
+/* Image, Voice & File Attachment Bubbles */
 .message-bubble.has-image {
   padding: 4px;
+}
+
+.message-bubble:has(.voice-message) {
+  padding: 9px 12px 8px;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .message-image-wrap {
@@ -1556,6 +1562,10 @@
 
   .message-wrapper {
     max-width: 85%;
+  }
+
+  .message-bubble:has(.voice-message) {
+    padding: 8px 10px 7px;
   }
 
   .chatwindow-input-bar {

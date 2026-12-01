@@ -53,7 +53,7 @@ const getBlockError = async (userId, conversation) => {
     return 'You blocked this user. Unblock to send messages.';
   }
   if (other && other.blockedUsers.some((id) => id.toString() === userId)) {
-    return "You can't send messages to this user.";
+    return 'You have been blocked by this user.';
   }
   return '';
 };
