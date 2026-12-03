@@ -8,7 +8,7 @@ const DB_NAME = 'chat-app-e2ee';
 const DB_VERSION = 1;
 const KEY_STORE = 'keys';
 
-const ECDH_ALGORITHM = {
+export const ECDH_ALGORITHM = {
   name: 'ECDH',
   namedCurve: 'P-256',
 };
@@ -24,9 +24,11 @@ export const UNABLE_TO_DECRYPT_TEXT = '[Unable to decrypt message]';
 const pendingEnsureMap = new Map();
 const recipientKeyCache = new Map();
 const pendingRecipientFetchMap = new Map();
+const conversationKeysCache = new Map();
+const pendingConversationFetchMap = new Map();
 const derivedAesKeyCache = new Map();
 
-const getCryptoObject = () => {
+export const getCryptoObject = () => {
   const cryptoObj =
     (typeof window !== 'undefined' ? window.crypto : undefined) || globalThis.crypto;
   if (!cryptoObj) {
@@ -35,7 +37,7 @@ const getCryptoObject = () => {
   return cryptoObj;
 };
 
-const getSubtleCrypto = () => {
+export const getSubtleCrypto = () => {
   const cryptoObj = getCryptoObject();
   if (!cryptoObj.subtle) {
     throw new Error('Web Crypto API (crypto.subtle) is not available');
@@ -43,7 +45,7 @@ const getSubtleCrypto = () => {
   return cryptoObj.subtle;
 };
 
-const bytesToBase64 = (bytes) => {
+export const bytesToBase64 = (bytes) => {
   if (typeof Buffer !== 'undefined') {
     return Buffer.from(bytes).toString('base64');
   }
@@ -55,7 +57,7 @@ const bytesToBase64 = (bytes) => {
   return btoa(binary);
 };
 
-const base64ToBytes = (base64) => {
+export const base64ToBytes = (base64) => {
   if (typeof base64 !== 'string' || base64.length === 0) {
     throw new Error('Invalid base64 string');
   }
@@ -145,14 +147,31 @@ const runStoreOperation = async (mode, executor) => {
   }
 };
 
-/**
- * Generates a non-extractable ECDH P-256 key pair.
- * Public keys remain extractable in Web Crypto for JWK export;
- * private keys stay non-extractable and are persisted in IndexedDB.
- */
-export const generateKeyPair = async () => {
+// Generates an ECDH P-256 key pair (private key is non-extractable unless extractable=true for backup)
+export const generateKeyPair = async (extractable = false) => {
   const subtle = getSubtleCrypto();
-  return subtle.generateKey(ECDH_ALGORITHM, false, ['deriveKey', 'deriveBits']);
+  return subtle.generateKey(ECDH_ALGORITHM, Boolean(extractable), ['deriveKey', 'deriveBits']);
+};
+
+// Re-imports an extractable private key as non-extractable and clears temporary key bytes
+export const toNonExtractablePrivateKey = async (privateKey) => {
+  if (!privateKey) {
+    throw new Error('Private key is required');
+  }
+  if (!privateKey.extractable) {
+    return privateKey;
+  }
+
+  const subtle = getSubtleCrypto();
+  const pkcs8 = new Uint8Array(await subtle.exportKey('pkcs8', privateKey));
+  try {
+    return await subtle.importKey('pkcs8', pkcs8, ECDH_ALGORITHM, false, [
+      'deriveKey',
+      'deriveBits',
+    ]);
+  } finally {
+    pkcs8.fill(0);
+  }
 };
 
 /**
@@ -198,6 +217,9 @@ export const savePrivateKey = async (userId, privateKey, publicKey = null) => {
   }
   if (!privateKey) {
     throw new Error('Private key is required');
+  }
+  if (privateKey.extractable) {
+    throw new Error('Refusing to store an extractable private key');
   }
 
   await runStoreOperation('readwrite', (store) =>
@@ -245,7 +267,7 @@ export const hasLocalEncryptionKey = async (userId) => {
   }
 };
 
-const clearDerivedKeysForUser = (userId) => {
+export const clearDerivedKeysForUser = (userId) => {
   const normalizedId = normalizeUserId(userId);
   if (!normalizedId) return;
   for (const key of derivedAesKeyCache.keys()) {
@@ -255,13 +277,7 @@ const clearDerivedKeysForUser = (userId) => {
   }
 };
 
-const deletePrivateKey = async (userId) => {
-  const normalizedId = normalizeUserId(userId);
-  if (!normalizedId) return;
-  await runStoreOperation('readwrite', (store) => store.delete(normalizedId));
-};
-
-const uploadPublicJwk = async (publicJwk, options = {}) => {
+export const uploadPublicJwk = async (publicJwk, options = {}) => {
   if (typeof options.uploadPublicKey === 'function') {
     await options.uploadPublicKey(publicJwk);
   } else {
@@ -273,10 +289,23 @@ const uploadPublicJwk = async (publicJwk, options = {}) => {
 const isMatchingPublicJwk = (a, b) =>
   Boolean(a && b && a.kty === b.kty && a.crv === b.crv && a.x === b.x && a.y === b.y);
 
-/**
- * Ensures the authenticated user has an E2EE key pair stored locally and
- * their public key on the server matches the local key. Safe against concurrent calls.
- */
+const fetchServerBackup = async (options = {}) => {
+  if (typeof options.fetchKeyBackup === 'function') {
+    return options.fetchKeyBackup();
+  }
+  const { default: api } = await import('../api/api.js');
+  try {
+    const response = await api.get('/keys/backup');
+    return response.data || null;
+  } catch (error) {
+    if (error?.response?.status === 404) {
+      return null;
+    }
+    throw error;
+  }
+};
+
+// Checks local key vs server publicKey and backup state without generating unbacked keys
 export const ensureUserKeys = async (userId, options = {}) => {
   const normalizedId = normalizeUserId(userId);
   if (!normalizedId) {
@@ -289,46 +318,68 @@ export const ensureUserKeys = async (userId, options = {}) => {
 
   const task = (async () => {
     const existingRecord = await getKeyRecord(normalizedId);
-    if (existingRecord?.privateKey) {
-      const shouldCheckServer =
-        !options.skipServerSync &&
-        Boolean(existingRecord.publicKey) &&
-        (typeof options.fetchPublicKey === 'function' ||
-          typeof options.uploadPublicKey !== 'function');
+    let serverRecord = null;
+    let hasUsableLocalKey = false;
 
-      if (shouldCheckServer) {
-        try {
-          const serverRecord = await getRecipientPublicKey(normalizedId, {
-            ...options,
-            forceRefresh: true,
-          });
-          if (!isMatchingPublicJwk(serverRecord?.publicKey, existingRecord.publicKey)) {
-            await uploadPublicJwk(existingRecord.publicKey, options);
-            invalidatePeerKeyCache(normalizedId);
-            return { status: 'synced', publicKey: existingRecord.publicKey };
-          }
-        } catch {
-          // Keep existing local key intact if server sync check fails temporarily
-        }
+    if (existingRecord?.privateKey) {
+      if (options.skipServerSync) {
+        return { status: 'existing' };
       }
 
+      try {
+        serverRecord = await getRecipientPublicKey(normalizedId, {
+          ...options,
+          forceRefresh: true,
+        });
+      } catch {
+        // Keep existing local key intact if server check fails temporarily
+        return { status: 'existing' };
+      }
+
+      if (existingRecord.publicKey) {
+        if (!serverRecord?.publicKey) {
+          await uploadPublicJwk(existingRecord.publicKey, options);
+          invalidatePeerKeyCache(normalizedId);
+          return { status: 'synced', publicKey: existingRecord.publicKey };
+        }
+        if (isMatchingPublicJwk(serverRecord.publicKey, existingRecord.publicKey)) {
+          hasUsableLocalKey = true;
+        }
+      } else if (!serverRecord?.publicKey) {
+        hasUsableLocalKey = true;
+      }
+
+      if (hasUsableLocalKey) {
+        return { status: 'existing' };
+      }
+    }
+
+    const backup = await fetchServerBackup(options);
+    if (!serverRecord) {
+      try {
+        serverRecord = await getRecipientPublicKey(normalizedId, {
+          ...options,
+          forceRefresh: true,
+        });
+      } catch {
+        serverRecord = null;
+      }
+    }
+
+    if (backup && backup.encryptedPrivateKey && backup.keySalt && backup.keyIv) {
+      return {
+        status: 'needs_backup',
+        backup,
+        serverPublicKey: serverRecord?.publicKey || null,
+      };
+    }
+
+    // Legacy user with a local key (no publicKey saved locally) and no server backup
+    if (existingRecord?.privateKey && !existingRecord.publicKey) {
       return { status: 'existing' };
     }
 
-    const keyPair = await generateKeyPair();
-    const publicJwk = await exportPublicKey(keyPair.publicKey);
-
-    await savePrivateKey(normalizedId, keyPair.privateKey, publicJwk);
-    clearDerivedKeysForUser(normalizedId);
-
-    try {
-      await uploadPublicJwk(publicJwk, options);
-    } catch (uploadError) {
-      await deletePrivateKey(normalizedId).catch(() => {});
-      throw uploadError;
-    }
-
-    return { status: 'created', publicKey: publicJwk };
+    return { status: 'needs_setup' };
   })();
 
   pendingEnsureMap.set(normalizedId, task);
@@ -345,7 +396,19 @@ export const ensureUserKeys = async (userId, options = {}) => {
 export const clearE2eeMemoryCaches = () => {
   recipientKeyCache.clear();
   pendingRecipientFetchMap.clear();
+  conversationKeysCache.clear();
+  pendingConversationFetchMap.clear();
   derivedAesKeyCache.clear();
+};
+
+/**
+ * Invalidates cached bulk member public keys for a conversation.
+ */
+export const invalidateConversationKeyCache = (conversationId) => {
+  const normalizedId = normalizeUserId(conversationId);
+  if (!normalizedId) return;
+  conversationKeysCache.delete(normalizedId);
+  pendingConversationFetchMap.delete(normalizedId);
 };
 
 /**
@@ -430,6 +493,74 @@ export const getRecipientPublicKey = async (recipientId, options = {}) => {
     return await fetchTask;
   } finally {
     pendingRecipientFetchMap.delete(normalizedId);
+  }
+};
+
+/**
+ * Bulk fetches and caches public keys for all members of a conversation
+ * from GET /api/conversations/:id/public-keys (30s TTL; evicts derived keys on rotation).
+ */
+export const getConversationMemberPublicKeys = async (conversationId, options = {}) => {
+  const normalizedId = normalizeUserId(conversationId);
+  if (!normalizedId) {
+    throw new Error('Valid conversationId is required');
+  }
+
+  const maxAge =
+    typeof options.maxCacheAgeMs === 'number'
+      ? options.maxCacheAgeMs
+      : PUBLIC_KEY_CACHE_TTL_MS;
+
+  if (!options.forceRefresh && conversationKeysCache.has(normalizedId)) {
+    const cached = conversationKeysCache.get(normalizedId);
+    if (Date.now() - cached.fetchedAt < maxAge) {
+      return cached.members;
+    }
+  }
+
+  if (!options.forceRefresh && pendingConversationFetchMap.has(normalizedId)) {
+    return pendingConversationFetchMap.get(normalizedId);
+  }
+
+  const fetchTask = (async () => {
+    let rawList;
+    if (typeof options.fetchGroupPublicKeys === 'function') {
+      rawList = await options.fetchGroupPublicKeys(normalizedId);
+    } else {
+      const { default: api } = await import('../api/api.js');
+      const response = await api.get(`/conversations/${normalizedId}/public-keys`);
+      rawList = response.data;
+    }
+
+    const now = Date.now();
+    const members = (Array.isArray(rawList) ? rawList : [])
+      .map((item) => {
+        const uid = normalizeUserId(item?.userId);
+        if (!uid) return null;
+        const previousRecord = recipientKeyCache.get(uid);
+        const record = {
+          userId: uid,
+          publicKey: item?.publicKey || null,
+          keyUpdatedAt: item?.keyUpdatedAt || null,
+          fetchedAt: now,
+        };
+        if (hasPublicKeyChanged(previousRecord, record)) {
+          clearDerivedKeysForUser(uid);
+        }
+        recipientKeyCache.set(uid, record);
+        return record;
+      })
+      .filter(Boolean);
+
+    conversationKeysCache.set(normalizedId, { members, fetchedAt: now });
+    return members;
+  })();
+
+  pendingConversationFetchMap.set(normalizedId, fetchTask);
+  try {
+    return await fetchTask;
+  } finally {
+    pendingConversationFetchMap.delete(normalizedId);
   }
 };
 
@@ -548,7 +679,6 @@ export const encryptMessageForPeer = async (myUserId, peerUserId, plaintext, opt
     return { isEncrypted: false };
   }
 
-  await ensureUserKeys(normalizedMe, { ...options, skipServerSync: true });
   const recipientRecord = await getRecipientPublicKey(normalizedPeer, options);
   if (!recipientRecord?.publicKey) {
     return { isEncrypted: false };
@@ -621,6 +751,186 @@ export const decryptMessageForPeer = async (
 };
 
 /**
+ * Encrypts a group text message once with a fresh AES-GCM 256 message key and wraps
+ * that message key per member (including sender) using pairwise ECDH + HKDF keys.
+ * Falls back to { isEncrypted: false } if no recipient member has a public key.
+ */
+export const encryptMessageForGroup = async (
+  myUserId,
+  conversationId,
+  plaintext,
+  options = {}
+) => {
+  const normalizedMe = normalizeUserId(myUserId);
+  const normalizedConvo = normalizeUserId(conversationId);
+  if (!normalizedMe || !normalizedConvo) {
+    return { isEncrypted: false };
+  }
+
+  const memberRecords = await getConversationMemberPublicKeys(normalizedConvo, options);
+  const otherMembersWithKeys = memberRecords.filter(
+    (m) => m.userId !== normalizedMe && Boolean(m.publicKey)
+  );
+  if (otherMembersWithKeys.length === 0) {
+    return { isEncrypted: false };
+  }
+
+  const localRecord = await getKeyRecord(normalizedMe);
+  const myPrivateKey = localRecord?.privateKey;
+  if (!myPrivateKey) {
+    throw new Error('Local private key missing after key initialization');
+  }
+
+  const cryptoObj = getCryptoObject();
+  const subtle = getSubtleCrypto();
+
+  // Generate an extractable per-message AES-GCM 256 key, encrypt text once, then wrap raw bytes
+  const messageKey = await subtle.generateKey(
+    { name: 'AES-GCM', length: 256 },
+    true,
+    ['encrypt', 'decrypt']
+  );
+  const { ciphertext, iv } = await encryptText(plaintext, messageKey);
+  const rawMessageKeyBytes = new Uint8Array(await subtle.exportKey('raw', messageKey));
+
+  const wrappedKeys = [];
+  try {
+    for (const member of memberRecords) {
+      const targetPubJwk =
+        member.userId === normalizedMe
+          ? localRecord.publicKey || member.publicKey
+          : member.publicKey;
+      if (!targetPubJwk) continue;
+
+      const pairKey = await deriveSharedAesKey(myPrivateKey, targetPubJwk, {
+        myUserId: normalizedMe,
+        peerUserId: member.userId,
+        peerKeyUpdatedAt: member.keyUpdatedAt,
+      });
+
+      const wrapIv = cryptoObj.getRandomValues(new Uint8Array(AES_IV_LENGTH));
+      const wrappedBuffer = await subtle.encrypt(
+        { name: 'AES-GCM', iv: wrapIv },
+        pairKey,
+        rawMessageKeyBytes
+      );
+
+      wrappedKeys.push({
+        userId: member.userId,
+        wrappedKey: bytesToBase64(new Uint8Array(wrappedBuffer)),
+        iv: bytesToBase64(wrapIv),
+      });
+    }
+  } finally {
+    rawMessageKeyBytes.fill(0);
+  }
+
+  if (wrappedKeys.length === 0) {
+    return { isEncrypted: false };
+  }
+
+  return {
+    isEncrypted: true,
+    ciphertext,
+    iv,
+    wrappedKeys,
+  };
+};
+
+/**
+ * Decrypts a group message by finding my wrappedKeys entry, deriving the pairwise key
+ * with the sender's public key, unwrapping the AES-GCM message key, and decrypting text.
+ * Retries once with forceRefresh and returns UNABLE_TO_DECRYPT_TEXT on failure.
+ */
+export const decryptMessageForGroup = async (
+  myUserId,
+  senderId,
+  ciphertext,
+  iv,
+  wrappedKeys,
+  options = {}
+) => {
+  const normalizedMe = normalizeUserId(myUserId);
+  const normalizedSender = normalizeUserId(senderId);
+  if (
+    !normalizedMe ||
+    !normalizedSender ||
+    !ciphertext ||
+    !iv ||
+    !Array.isArray(wrappedKeys) ||
+    wrappedKeys.length === 0
+  ) {
+    return { text: UNABLE_TO_DECRYPT_TEXT, decryptionFailed: true };
+  }
+
+  const myWrappedEntry = wrappedKeys.find(
+    (entry) => normalizeUserId(entry?.userId) === normalizedMe
+  );
+  if (!myWrappedEntry?.wrappedKey || !myWrappedEntry?.iv) {
+    return { text: UNABLE_TO_DECRYPT_TEXT, decryptionFailed: true };
+  }
+
+  try {
+    const localRecord = await getKeyRecord(normalizedMe);
+    const myPrivateKey = localRecord?.privateKey;
+    if (!myPrivateKey) {
+      return { text: UNABLE_TO_DECRYPT_TEXT, decryptionFailed: true };
+    }
+
+    const unwrapAndDecrypt = async (senderPubJwk, keyUpdatedAt) => {
+      const pairKey = await deriveSharedAesKey(myPrivateKey, senderPubJwk, {
+        myUserId: normalizedMe,
+        peerUserId: normalizedSender,
+        peerKeyUpdatedAt: keyUpdatedAt,
+      });
+      const wrapIvBytes = base64ToBytes(myWrappedEntry.iv);
+      if (wrapIvBytes.byteLength !== AES_IV_LENGTH) {
+        throw new Error('Invalid wrapped key IV length');
+      }
+      const wrappedBytes = base64ToBytes(myWrappedEntry.wrappedKey);
+      const subtle = getSubtleCrypto();
+      const rawMessageKeyBuffer = await subtle.decrypt(
+        { name: 'AES-GCM', iv: wrapIvBytes },
+        pairKey,
+        wrappedBytes
+      );
+      const messageKey = await subtle.importKey(
+        'raw',
+        rawMessageKeyBuffer,
+        { name: 'AES-GCM', length: 256 },
+        false,
+        ['decrypt']
+      );
+      return decryptText(ciphertext, iv, messageKey);
+    };
+
+    const attemptDecrypt = async (forceRefresh) => {
+      if (normalizedSender === normalizedMe && !forceRefresh && localRecord?.publicKey) {
+        return unwrapAndDecrypt(localRecord.publicKey, localRecord.updatedAt || 'local');
+      }
+      const senderRecord = await getRecipientPublicKey(normalizedSender, {
+        ...options,
+        forceRefresh,
+      });
+      if (!senderRecord?.publicKey) {
+        throw new Error('Sender public key unavailable');
+      }
+      return unwrapAndDecrypt(senderRecord.publicKey, senderRecord.keyUpdatedAt);
+    };
+
+    try {
+      const text = await attemptDecrypt(false);
+      return { text, decryptionFailed: false };
+    } catch {
+      const text = await attemptDecrypt(true);
+      return { text, decryptionFailed: false };
+    }
+  } catch {
+    return { text: UNABLE_TO_DECRYPT_TEXT, decryptionFailed: true };
+  }
+};
+
+/**
  * Resolves the peer userId in a 1-to-1 conversation.
  */
 export const getDirectChatPeerId = (conversation, myUserId) => {
@@ -633,35 +943,152 @@ export const getDirectChatPeerId = (conversation, myUserId) => {
 };
 
 /**
- * Decrypts a 1-to-1 message and its optional encrypted replyTo target without throwing.
- * Keeps group messages, system messages, and plaintext messages untouched.
+ * Encrypts plaintext for a 1-to-1 or group conversation when recipient keys exist,
+ * falling back to plaintext only when no recipient holds a publicKey.
+ */
+export const encryptTextForConversation = async (
+  myUserId,
+  conversation,
+  plaintext,
+  options = {}
+) => {
+  const normalizedMe = normalizeUserId(myUserId);
+  const convoId = normalizeUserId(conversation?._id || conversation?.id);
+  if (!normalizedMe || !convoId || typeof plaintext !== 'string' || !plaintext) {
+    return { isEncrypted: false, text: plaintext || '' };
+  }
+
+  if (conversation?.isGroup) {
+    const encryptedResult = await encryptMessageForGroup(
+      normalizedMe,
+      convoId,
+      plaintext,
+      options
+    );
+    if (encryptedResult.isEncrypted) {
+      return {
+        isEncrypted: true,
+        ciphertext: encryptedResult.ciphertext,
+        iv: encryptedResult.iv,
+        wrappedKeys: encryptedResult.wrappedKeys,
+      };
+    }
+    return { isEncrypted: false, text: plaintext };
+  }
+
+  const peerId = getDirectChatPeerId(conversation, normalizedMe);
+  if (!peerId) {
+    return { isEncrypted: false, text: plaintext };
+  }
+
+  const encryptedResult = await encryptMessageForPeer(
+    normalizedMe,
+    peerId,
+    plaintext,
+    options
+  );
+  if (encryptedResult.isEncrypted) {
+    return {
+      isEncrypted: true,
+      ciphertext: encryptedResult.ciphertext,
+      iv: encryptedResult.iv,
+    };
+  }
+  return { isEncrypted: false, text: plaintext };
+};
+
+/**
+ * Builds per-target forward payloads, re-encrypting text messages per recipient conversation
+ * and blocking undecryptable messages.
+ */
+export const buildForwardPayloads = async (
+  myUserId,
+  message,
+  targetConversations = [],
+  options = {}
+) => {
+  if (!message || message.isDeleted || message.isSystem) {
+    throw new Error("You can't forward this message");
+  }
+
+  const cleanText = typeof message.text === 'string' ? message.text.trim() : '';
+  const hasAttachment = Boolean(message.attachment);
+  if (message.decryptionFailed || (message.isEncrypted && !hasAttachment && !cleanText)) {
+    throw new Error('Encrypted message could not be decrypted and cannot be forwarded');
+  }
+  if (!hasAttachment && !cleanText) {
+    throw new Error('Message cannot be empty');
+  }
+
+  const targets = [];
+  for (const convo of targetConversations) {
+    const conversationId = normalizeUserId(convo?._id || convo?.id);
+    if (!conversationId) {
+      throw new Error('Invalid target conversation');
+    }
+
+    if (hasAttachment) {
+      targets.push({
+        conversationId,
+        isEncrypted: false,
+        ...(cleanText ? { text: cleanText } : {}),
+      });
+      continue;
+    }
+
+    const encryptedPayload = await encryptTextForConversation(
+      myUserId,
+      convo,
+      cleanText,
+      options
+    );
+    targets.push({
+      conversationId,
+      ...encryptedPayload,
+    });
+  }
+
+  return { targets, forwardedText: cleanText };
+};
+
+/**
+ * Decrypts a 1-to-1 or group encrypted message and its optional encrypted replyTo target
+ * without throwing. Keeps plaintext and system messages untouched.
  */
 export const decryptMessageRecord = async (msg, conversation, myUserId, options = {}) => {
-  if (!msg || conversation?.isGroup) {
+  if (!msg) {
     return msg;
   }
 
   const myIdStr = normalizeUserId(myUserId);
-  const resolvePeerForTarget = (target) => {
+  const isGroupConvo = Boolean(conversation?.isGroup);
+
+  const decryptTarget = async (target) => {
     const senderId = normalizeUserId(target?.sender?._id || target?.sender);
-    if (senderId && myIdStr && senderId !== myIdStr) {
-      return senderId;
+    const hasWrappedKeys = Array.isArray(target?.wrappedKeys) && target.wrappedKeys.length > 0;
+    if (isGroupConvo || hasWrappedKeys) {
+      return decryptMessageForGroup(
+        myIdStr,
+        senderId,
+        target.ciphertext,
+        target.iv,
+        target.wrappedKeys,
+        options
+      );
     }
-    return getDirectChatPeerId(conversation, myIdStr);
+
+    const peerId =
+      senderId && myIdStr && senderId !== myIdStr
+        ? senderId
+        : getDirectChatPeerId(conversation, myIdStr);
+    return decryptMessageForPeer(myIdStr, peerId, target.ciphertext, target.iv, options);
   };
 
   let nextMsg = msg;
 
   if (msg.isEncrypted && !msg.isDeleted && !msg.isSystem && !msg.text) {
     if (msg.ciphertext && msg.iv) {
-      const peerId = resolvePeerForTarget(msg);
-      const { text, decryptionFailed } = await decryptMessageForPeer(
-        myIdStr,
-        peerId,
-        msg.ciphertext,
-        msg.iv,
-        options
-      );
+      const { text, decryptionFailed } = await decryptTarget(msg);
       nextMsg = { ...nextMsg, text, decryptionFailed };
     }
   }
@@ -676,15 +1103,8 @@ export const decryptMessageRecord = async (msg, conversation, myUserId, options 
     replyObj.ciphertext &&
     replyObj.iv
   ) {
-    const replyPeerId = resolvePeerForTarget(replyObj);
     const { text: replyText, decryptionFailed: replyDecryptionFailed } =
-      await decryptMessageForPeer(
-        myIdStr,
-        replyPeerId,
-        replyObj.ciphertext,
-        replyObj.iv,
-        options
-      );
+      await decryptTarget(replyObj);
     nextMsg = {
       ...nextMsg,
       replyTo: {
@@ -699,25 +1119,30 @@ export const decryptMessageRecord = async (msg, conversation, myUserId, options 
 };
 
 /**
- * Decrypts encrypted lastMessage previews across a list of conversations for sidebar display.
+ * Decrypts encrypted lastMessage preview on a single conversation (1-to-1 or group).
+ */
+export const decryptConversationRecord = async (convo, myUserId, options = {}) => {
+  if (!convo || !convo.lastMessage?.isEncrypted) {
+    return convo;
+  }
+  const decryptedLast = await decryptMessageRecord(
+    convo.lastMessage,
+    convo,
+    myUserId,
+    options
+  );
+  if (decryptedLast === convo.lastMessage) {
+    return convo;
+  }
+  return { ...convo, lastMessage: decryptedLast };
+};
+
+/**
+ * Decrypts encrypted lastMessage previews across conversations (both 1-to-1 and groups).
  */
 export const decryptConversationList = async (conversations, myUserId, options = {}) => {
   if (!Array.isArray(conversations) || conversations.length === 0) return [];
   return Promise.all(
-    conversations.map(async (convo) => {
-      if (!convo || convo.isGroup || !convo.lastMessage?.isEncrypted) {
-        return convo;
-      }
-      const decryptedLast = await decryptMessageRecord(
-        convo.lastMessage,
-        convo,
-        myUserId,
-        options
-      );
-      if (decryptedLast === convo.lastMessage) {
-        return convo;
-      }
-      return { ...convo, lastMessage: decryptedLast };
-    })
+    conversations.map((convo) => decryptConversationRecord(convo, myUserId, options))
   );
 };

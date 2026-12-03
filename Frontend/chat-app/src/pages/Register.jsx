@@ -1,9 +1,8 @@
 import { useState, useEffect, useRef } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { Eye, EyeOff } from 'lucide-react';
-import api from '../api/api';
 import useServerStatus from '../hooks/useServerStatus';
-import { ensureUserKeys } from '../crypto/e2ee';
+import { registerWithKeys } from '../crypto/keyBackup';
 import './Register.css';
 
 /**
@@ -72,11 +71,13 @@ function Register() {
       }
     }
 
-    // Validate password (min 6 characters)
+    // Validate password (10-128 characters)
     if (!password) {
       currentErrors.password = 'Password is required';
-    } else if (password.length < 6) {
-      currentErrors.password = 'Password must be at least 6 characters';
+    } else if (password.length < 10) {
+      currentErrors.password = 'Password must be at least 10 characters';
+    } else if (password.length > 128) {
+      currentErrors.password = 'Password must be 128 characters or less';
     }
 
     setErrors(currentErrors);
@@ -101,31 +102,20 @@ function Register() {
     }, 3000);
 
     try {
-      // Send registration request to backend
-      const response = await api.post('/auth/register', {
-        name: name.trim(),
-        email: email.trim(),
-        phone: phone.trim(),
-        password: password,
+      await registerWithKeys({
+        name,
+        email,
+        phone,
+        password,
       });
 
-      // Save token and user information to localStorage
-      localStorage.setItem('token', response.data.token);
-      localStorage.setItem('user', JSON.stringify(response.data.user));
-
-      // Initialize E2EE key pair in IndexedDB and upload public key
-      try {
-        await ensureUserKeys(response.data.user?._id);
-      } catch (keyError) {
-        console.error('Failed to initialize E2EE keys:', keyError?.message || keyError);
-      }
-
-      // Redirect to home page
       navigate('/home');
     } catch (error) {
       // Capture error message from server response or fallback to generic message
       const errorMessage =
-        error.response?.data?.message || 'Registration failed. Please try again.';
+        error.response?.data?.message ||
+        error.message ||
+        'Registration failed. Please try again.';
       setServerError(errorMessage);
     } finally {
       if (slowTimerRef.current) clearTimeout(slowTimerRef.current);
@@ -244,7 +234,7 @@ function Register() {
                 id="register-password"
                 type={showPassword ? 'text' : 'password'}
                 className={`register-input ${errors.password ? 'input-error' : ''}`}
-                placeholder="At least 6 characters"
+                placeholder="At least 10 characters"
                 value={password}
                 onChange={(e) => {
                   setPassword(e.target.value);

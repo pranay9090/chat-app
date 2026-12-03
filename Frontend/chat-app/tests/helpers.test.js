@@ -8,6 +8,7 @@ import {
   isAdmin,
   isDifferentDay,
   searchDecryptedMessages,
+  getMessageDeliveryState,
 } from '../src/utils/chatHelpers.js';
 import { hasValidToken } from '../src/utils/authHelpers.js';
 import { EMOJI_CATEGORIES } from '../src/utils/emojiList.js';
@@ -107,6 +108,9 @@ test('EMOJI_CATEGORIES provides searchable categories and resolveTheme resolves 
 
 test('fileHelpers validate type/size, format size, label extensions, and build previews', () => {
   assert.equal(validateFile({ type: 'image/png', size: 1024 }), '');
+  assert.equal(validateFile({ type: 'IMAGE/PNG; charset=utf-8', size: 1024 }), '');
+  assert.equal(validateFile({ type: 'audio/webm;codecs=opus', size: 2048 }), '');
+  assert.equal(validateFile({ type: 'audio/ogg;codecs=opus', size: 2048 }), '');
   assert.equal(validateFile({ type: 'application/x-msdownload', size: 100 }), 'File type not supported');
   assert.equal(validateFile({ type: 'application/pdf', size: MAX_SIZE + 1 }), 'File is too large (max 10 MB)');
 
@@ -138,4 +142,32 @@ test('searchDecryptedMessages searches case-insensitively newest-first and skips
     ['4', '1']
   );
   assert.deepEqual(searchDecryptedMessages(list, 's'), []);
+});
+
+test('getMessageDeliveryState ignores former/removed members in group readBy and deliveredTo ticks', () => {
+  const groupConvo = {
+    _id: 'grp-1',
+    isGroup: true,
+    members: [{ _id: 'alice' }, { _id: 'bob' }, { _id: 'carol' }],
+  };
+
+  // Carol hasn't read/received yet, even though removed member "dave" is still in readBy/deliveredTo
+  const partialMsg = {
+    readBy: ['alice', 'bob', 'dave'],
+    deliveredTo: ['alice', 'bob', 'dave'],
+  };
+  assert.deepEqual(getMessageDeliveryState(partialMsg, groupConvo), {
+    isReadByAll: false,
+    isDeliveredToAll: false,
+  });
+
+  // Once all current members (alice, bob, carol) are present, ticks become true
+  const completeMsg = {
+    readBy: ['alice', 'bob', 'carol', 'dave'],
+    deliveredTo: ['alice', 'bob', 'carol', 'dave'],
+  };
+  assert.deepEqual(getMessageDeliveryState(completeMsg, groupConvo), {
+    isReadByAll: true,
+    isDeliveredToAll: true,
+  });
 });

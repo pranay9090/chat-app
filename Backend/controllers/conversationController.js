@@ -8,6 +8,8 @@ import Conversation from '../models/Conversation.js';
 import Message from '../models/Message.js';
 import User from '../models/User.js';
 import { isValidAvatar } from '../utils/avatarCheck.js';
+import { getUserMessageCutoff } from '../utils/conversationVisibility.js';
+import { syncPresenceForUsers } from '../socket/socketHandler.js';
 
 // Create a system message and update conversation lastMessage
 const createSystemMessage = async (conversation, actorId, text) => {
@@ -36,6 +38,38 @@ const populateConversation = (conversation) =>
     { path: 'members', select: 'name email avatar lastSeen' },
     { path: 'lastMessage', populate: { path: 'sender', select: 'name' } },
   ]);
+
+// Strip private per-user flag arrays before sending or broadcasting a conversation
+const sanitizeConversationForBroadcast = (conversation) => {
+  const obj =
+    typeof conversation?.toObject === 'function'
+      ? conversation.toObject()
+      : { ...conversation };
+  const {
+    pinnedBy: _p,
+    mutedBy: _m,
+    archivedBy: _a,
+    deletedBy: _d,
+    clearedBy: _c,
+    ...rest
+  } = obj;
+  return rest;
+};
+
+// Format a conversation for a specific user with boolean pin/mute/archive flags and private arrays stripped
+const formatConversationForUser = (conversation, userId, extras = {}) => {
+  const uid = userId?.toString();
+  const isPinned = (conversation?.pinnedBy || []).some((id) => id?.toString() === uid);
+  const isMuted = (conversation?.mutedBy || []).some((id) => id?.toString() === uid);
+  const isArchived = (conversation?.archivedBy || []).some((id) => id?.toString() === uid);
+  return {
+    ...sanitizeConversationForBroadcast(conversation),
+    isPinned,
+    isMuted,
+    isArchived,
+    ...extras,
+  };
+};
 
 // Validate group exists, user is a member, and user is an admin
 const getAdminGroup = async (req, res) => {
@@ -117,11 +151,22 @@ export const createOrGetConversation = async (req, res) => {
         },
       });
 
-    // 2. If already exists, return it
+    // 2. If already exists, return it with caller-specific flags and private arrays stripped
     if (conversation) {
       const convoObject = conversation.toObject();
-      convoObject.unreadCount = 0;
-      return res.status(200).json(convoObject);
+      const cutoff = getUserMessageCutoff(convoObject, currentUserId);
+      const lastMessage =
+        cutoff &&
+        convoObject.lastMessage &&
+        new Date(convoObject.lastMessage.createdAt) <= cutoff
+          ? null
+          : convoObject.lastMessage;
+      return res.status(200).json(
+        formatConversationForUser(convoObject, currentUserId, {
+          lastMessage,
+          unreadCount: 0,
+        })
+      );
     }
 
     // 3. Otherwise, create a new 1-to-1 conversation
@@ -133,10 +178,14 @@ export const createOrGetConversation = async (req, res) => {
     // Populate user member details (without passwords)
     conversation = await conversation.populate('members', 'name email avatar lastSeen');
 
-    const convoObject = conversation.toObject();
-    convoObject.unreadCount = 0;
+    const io = req.app.get('io');
+    if (io) {
+      await syncPresenceForUsers(io, conversation.members);
+    }
 
-    return res.status(201).json(convoObject);
+    return res.status(201).json(
+      formatConversationForUser(conversation, currentUserId, { unreadCount: 0 })
+    );
   } catch (error) {
     console.error('Error creating or getting conversation:', error.message);
     return res.status(500).json({
@@ -206,17 +255,24 @@ export const createGroup = async (req, res) => {
     );
     await populateConversation(groupConversation);
 
-    const groupObject = groupConversation.toObject();
-    groupObject.unreadCount = 0;
+    const sanitizedGroup = sanitizeConversationForBroadcast(groupConversation);
+    const groupPayload = {
+      ...sanitizedGroup,
+      unreadCount: 0,
+      isPinned: false,
+      isMuted: false,
+      isArchived: false,
+    };
 
     // 6. Real-time notification: emit "newConversation" to every member's personal room EXCEPT creator
     const io = req.app.get('io');
     if (io) {
       const otherMemberIds = allMemberIds.filter((id) => id !== currentUserId);
-      emitToUsers(io, otherMemberIds, 'newConversation', groupObject);
+      emitToUsers(io, otherMemberIds, 'newConversation', groupPayload);
+      await syncPresenceForUsers(io, groupConversation.members);
     }
 
-    return res.status(201).json(groupObject);
+    return res.status(201).json(groupPayload);
   } catch (error) {
     console.error('Error creating group conversation:', error.message);
     return res.status(500).json({
@@ -251,24 +307,34 @@ export const getMyConversations = async (req, res) => {
     // 2. Keep active (non-deleted or re-activated) conversations and prepare single unread aggregation
     const activeConvos = [];
     const matchBranches = [];
+    const cutoffByConvo = new Map();
 
     for (const conversation of conversations) {
       const myDelete = conversation.deletedBy?.find(
-        (d) => d.user.toString() === currentUserId.toString()
+        (d) => d.user?.toString() === currentUserId.toString()
+      );
+      const myClear = conversation.clearedBy?.find(
+        (c) => c.user?.toString() === currentUserId.toString()
       );
 
       if (
         myDelete &&
+        (!myClear || new Date(myDelete.deletedAt) >= new Date(myClear.clearedAt)) &&
         (!conversation.lastMessage ||
           new Date(conversation.lastMessage.createdAt) <= new Date(myDelete.deletedAt))
       ) {
         continue;
       }
 
+      const cutoff = getUserMessageCutoff(conversation, currentUserId);
+      if (cutoff) {
+        cutoffByConvo.set(conversation._id.toString(), cutoff);
+      }
+
       activeConvos.push(conversation);
       matchBranches.push(
-        myDelete
-          ? { conversationId: conversation._id, createdAt: { $gt: myDelete.deletedAt } }
+        cutoff
+          ? { conversationId: conversation._id, createdAt: { $gt: cutoff } }
           : { conversationId: conversation._id }
       );
     }
@@ -277,7 +343,13 @@ export const getMyConversations = async (req, res) => {
     const unreadCountsByConvo = new Map();
     if (matchBranches.length > 0) {
       const unreadRows = await Message.aggregate([
-        { $match: { readBy: { $ne: currentUserId }, $or: matchBranches } },
+        {
+          $match: {
+            readBy: { $ne: currentUserId },
+            isDeleted: { $ne: true },
+            $or: matchBranches,
+          },
+        },
         { $group: { _id: '$conversationId', count: { $sum: 1 } } },
       ]);
       unreadRows.forEach((row) => {
@@ -285,26 +357,20 @@ export const getMyConversations = async (req, res) => {
       });
     }
 
-    // 4. Attach unread, pin, mute, and archive flags without exposing member ID lists
+    // 4. Attach unread, pin, mute, and archive flags without exposing internal per-user arrays
     const conversationsWithUnread = activeConvos.map((conversation) => {
       const convoId = conversation._id.toString();
-      const isPinned = (conversation.pinnedBy || []).some(
-        (id) => id.toString() === currentUserId.toString()
-      );
-      const isMuted = (conversation.mutedBy || []).some(
-        (id) => id.toString() === currentUserId.toString()
-      );
-      const isArchived = (conversation.archivedBy || []).some(
-        (id) => id.toString() === currentUserId.toString()
-      );
-      const { pinnedBy: _p, mutedBy: _m, archivedBy: _a, ...rest } = conversation;
-      return {
-        ...rest,
+      const cutoff = cutoffByConvo.get(convoId);
+      const lastMessage =
+        cutoff &&
+        conversation.lastMessage &&
+        new Date(conversation.lastMessage.createdAt) <= cutoff
+          ? null
+          : conversation.lastMessage;
+      return formatConversationForUser(conversation, currentUserId, {
+        lastMessage,
         unreadCount: unreadCountsByConvo.get(convoId) || 0,
-        isPinned,
-        isMuted,
-        isArchived,
-      };
+      });
     });
 
     return res.status(200).json(conversationsWithUnread);
@@ -316,8 +382,8 @@ export const getMyConversations = async (req, res) => {
   }
 };
 
-// Delete 1-to-1 conversation for current user only
-export const deleteConversation = async (req, res) => {
+// Clear a 1-to-1 conversation history for the current user only without updating timestamps
+export const clearConversation = async (req, res) => {
   try {
     const myId = req.user._id;
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
@@ -337,36 +403,81 @@ export const deleteConversation = async (req, res) => {
 
     if (conversation.isGroup) {
       return res.status(400).json({
-        message: 'Groups cannot be deleted, leave the group instead',
+        message: 'Only 1-to-1 chats can be cleared',
       });
     }
 
-    // Update existing deletion timestamp or add a new entry
-    const existing = conversation.deletedBy.find(
-      (d) => d.user.toString() === myId.toString()
+    const clearedAt = new Date();
+    const hasEntry = (conversation.clearedBy || []).some(
+      (c) => c.user?.toString() === myId.toString()
     );
-    if (existing) {
-      existing.deletedAt = new Date();
+
+    if (hasEntry) {
+      await Conversation.updateOne(
+        { _id: conversation._id, 'clearedBy.user': myId },
+        { $set: { 'clearedBy.$.clearedAt': clearedAt } },
+        { timestamps: false }
+      );
     } else {
-      conversation.deletedBy.push({ user: myId, deletedAt: new Date() });
+      await Conversation.updateOne(
+        { _id: conversation._id },
+        { $push: { clearedBy: { user: myId, clearedAt } } },
+        { timestamps: false }
+      );
     }
 
-    // Remove user from pinnedBy, mutedBy, and archivedBy as well
-    conversation.pinnedBy = (conversation.pinnedBy || []).filter(
-      (id) => id.toString() !== myId.toString()
-    );
-    conversation.mutedBy = (conversation.mutedBy || []).filter(
-      (id) => id.toString() !== myId.toString()
-    );
-    conversation.archivedBy = (conversation.archivedBy || []).filter(
-      (id) => id.toString() !== myId.toString()
-    );
-    conversation.markModified('pinnedBy');
-    conversation.markModified('mutedBy');
-    conversation.markModified('archivedBy');
+    return res.status(200).json({ success: true, clearedAt });
+  } catch (error) {
+    console.error('Error clearing conversation:', error.message);
+    return res.status(500).json({ message: 'Server error while clearing conversation' });
+  }
+};
 
-    await conversation.save();
-    return res.status(200).json({ success: true });
+// Soft-delete a 1-to-1 or group conversation for the current user only without deleting from the database
+export const deleteConversation = async (req, res) => {
+  try {
+    const myId = req.user._id;
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(404).json({ message: 'Conversation not found' });
+    }
+    const conversation = await Conversation.findById(req.params.id);
+    if (!conversation) {
+      return res.status(404).json({ message: 'Conversation not found' });
+    }
+
+    const isMember = conversation.members.some(
+      (id) => id.toString() === myId.toString()
+    );
+    if (!isMember) {
+      return res.status(403).json({ message: 'Access denied: You are not a member' });
+    }
+
+    const deletedAt = new Date();
+    const hasEntry = (conversation.deletedBy || []).some(
+      (d) => d.user?.toString() === myId.toString()
+    );
+
+    if (hasEntry) {
+      await Conversation.updateOne(
+        { _id: conversation._id, 'deletedBy.user': myId },
+        {
+          $set: { 'deletedBy.$.deletedAt': deletedAt },
+          $pull: { pinnedBy: myId, archivedBy: myId },
+        },
+        { timestamps: false }
+      );
+    } else {
+      await Conversation.updateOne(
+        { _id: conversation._id },
+        {
+          $push: { deletedBy: { user: myId, deletedAt } },
+          $pull: { pinnedBy: myId, archivedBy: myId },
+        },
+        { timestamps: false }
+      );
+    }
+
+    return res.status(200).json({ success: true, deletedAt });
   } catch (error) {
     console.error('Error deleting conversation:', error.message);
     return res.status(500).json({ message: 'Server error while deleting conversation' });
@@ -436,7 +547,7 @@ export const leaveGroup = async (req, res) => {
       const freshConvo = await Conversation.findById(conversation._id)
         .populate('members', 'name email avatar lastSeen')
         .populate({ path: 'lastMessage', populate: { path: 'sender', select: 'name' } });
-      const convoObj = freshConvo.toObject();
+      const convoObj = sanitizeConversationForBroadcast(freshConvo);
 
       const io = req.app.get('io');
       if (io) {
@@ -471,7 +582,7 @@ export const renameGroup = async (req, res) => {
       `${req.user.name} renamed the group to "${conversation.name}"`
     );
     await populateConversation(conversation);
-    const convoObj = conversation.toObject();
+    const convoObj = sanitizeConversationForBroadcast(conversation);
 
     const io = req.app.get('io');
     if (io) {
@@ -533,13 +644,20 @@ export const addMembers = async (req, res) => {
       `${req.user.name} added ${addedNames}`
     );
     await populateConversation(conversation);
-    const convoObj = conversation.toObject();
+    const convoObj = sanitizeConversationForBroadcast(conversation);
 
     const io = req.app.get('io');
     if (io) {
-      emitToUsers(io, newIds, 'newConversation', { ...convoObj, unreadCount: 0 });
+      emitToUsers(io, newIds, 'newConversation', {
+        ...convoObj,
+        unreadCount: 0,
+        isPinned: false,
+        isMuted: false,
+        isArchived: false,
+      });
       emitToUsers(io, oldMemberIds, 'conversationUpdated', convoObj);
       emitToUsers(io, oldMemberIds, 'newMessage', sysMsg);
+      await syncPresenceForUsers(io, conversation.members);
     }
 
     return res.status(200).json({ success: true });
@@ -579,6 +697,20 @@ export const removeMember = async (req, res) => {
     conversation.admins = (conversation.admins || []).filter(
       (id) => id.toString() !== targetUserId.toString()
     );
+    conversation.pinnedBy = (conversation.pinnedBy || []).filter(
+      (id) => id.toString() !== targetUserId.toString()
+    );
+    conversation.mutedBy = (conversation.mutedBy || []).filter(
+      (id) => id.toString() !== targetUserId.toString()
+    );
+    conversation.archivedBy = (conversation.archivedBy || []).filter(
+      (id) => id.toString() !== targetUserId.toString()
+    );
+    conversation.markModified?.('members');
+    conversation.markModified?.('admins');
+    conversation.markModified?.('pinnedBy');
+    conversation.markModified?.('mutedBy');
+    conversation.markModified?.('archivedBy');
 
     const sysMsg = await createSystemMessage(
       conversation,
@@ -586,7 +718,7 @@ export const removeMember = async (req, res) => {
       `${req.user.name} removed ${targetName}`
     );
     await populateConversation(conversation);
-    const convoObj = conversation.toObject();
+    const convoObj = sanitizeConversationForBroadcast(conversation);
 
     const io = req.app.get('io');
     if (io) {
@@ -639,7 +771,7 @@ export const makeAdmin = async (req, res) => {
       `${req.user.name} made ${targetName} an admin`
     );
     await populateConversation(conversation);
-    const convoObj = conversation.toObject();
+    const convoObj = sanitizeConversationForBroadcast(conversation);
 
     const io = req.app.get('io');
     if (io) {
@@ -766,7 +898,7 @@ export const changeGroupAvatar = async (req, res) => {
         : `${req.user.name} changed the group photo`;
     const sysMsg = await createSystemMessage(conversation, req.user._id, text);
     await populateConversation(conversation);
-    const convoObj = conversation.toObject();
+    const convoObj = sanitizeConversationForBroadcast(conversation);
 
     const io = req.app.get('io');
     if (io) {
@@ -806,7 +938,7 @@ export const changeGroupDescription = async (req, res) => {
         : `${req.user.name} changed the group description`;
     const sysMsg = await createSystemMessage(conversation, req.user._id, sysText);
     await populateConversation(conversation);
-    const convoObj = conversation.toObject();
+    const convoObj = sanitizeConversationForBroadcast(conversation);
 
     const io = req.app.get('io');
     if (io) {
@@ -863,5 +995,48 @@ export const toggleArchive = async (req, res) => {
   } catch (error) {
     console.error('Error toggling archive:', error.message);
     return res.status(500).json({ message: 'Server error while toggling archive' });
+  }
+};
+
+// Fetch public keys for all current members of a conversation (requester must be a member)
+export const getConversationPublicKeys = async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(404).json({ message: 'Conversation not found' });
+    }
+
+    const conversation = await Conversation.findById(id).select('members').lean();
+    if (!conversation) {
+      return res.status(404).json({ message: 'Conversation not found' });
+    }
+
+    const myIdStr = req.user._id.toString();
+    const isMember = (conversation.members || []).some(
+      (memberId) => memberId.toString() === myIdStr
+    );
+    if (!isMember) {
+      return res.status(403).json({ message: 'Access denied: You are not a member' });
+    }
+
+    const memberIds = (conversation.members || []).map((m) => m.toString());
+    const users = await User.find({ _id: { $in: memberIds } })
+      .select('publicKey keyUpdatedAt')
+      .lean();
+
+    const byId = new Map((users || []).map((u) => [u._id.toString(), u]));
+    const keys = memberIds.map((uid) => {
+      const user = byId.get(uid);
+      return {
+        userId: uid,
+        publicKey: user?.publicKey ?? null,
+        keyUpdatedAt: user?.keyUpdatedAt ?? null,
+      };
+    });
+
+    return res.status(200).json(keys);
+  } catch (error) {
+    console.error('Error fetching conversation public keys:', error.message);
+    return res.status(500).json({ message: 'Server error while fetching conversation public keys' });
   }
 };

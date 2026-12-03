@@ -30,7 +30,7 @@ const getMessageAndConversation = async (messageId, userId) => {
     return { error: 'Message not found' };
   }
   const conversation = await Conversation.findById(message.conversationId)
-    .select('members')
+    .select('members isGroup')
     .lean();
   if (!conversation) {
     return { error: 'Conversation not found' };
@@ -58,6 +58,34 @@ const getBlockError = async (userId, conversation) => {
   return '';
 };
 
+// Broadcast current scoped onlineUsers and lastSeen for newly linked conversation peers
+export const syncPresenceForUsers = async (io, membersOrIds) => {
+  if (!io || !Array.isArray(membersOrIds) || membersOrIds.length === 0) return;
+  try {
+    const memberIds = Array.from(
+      new Set(membersOrIds.map((m) => (m?._id || m)?.toString()).filter(Boolean))
+    );
+    if (memberIds.length === 0) return;
+
+    await emitScopedOnlineUsers(io, memberIds, onlineUsers);
+
+    const onlineTargets = memberIds.filter((id) => Boolean(onlineUsers[id]));
+    if (onlineTargets.length === 0) return;
+
+    membersOrIds.forEach((member) => {
+      const peerId = (member?._id || member)?.toString();
+      if (!peerId || onlineUsers[peerId] || !member?.lastSeen) return;
+      onlineTargets.forEach((targetId) => {
+        if (targetId !== peerId) {
+          io.to(targetId).emit('userLastSeen', { userId: peerId, lastSeen: member.lastSeen });
+        }
+      });
+    });
+  } catch (error) {
+    console.log('syncPresenceForUsers error:', error.message);
+  }
+};
+
 // save a message, update lastMessage/archives, and deliver to other members
 export const createAndDeliverMessage = async (io, userId, conversation, data) => {
   const isEncrypted = Boolean(data.isEncrypted);
@@ -68,6 +96,7 @@ export const createAndDeliverMessage = async (io, userId, conversation, data) =>
     ciphertext: isEncrypted ? data.ciphertext : null,
     iv: isEncrypted ? data.iv : null,
     isEncrypted,
+    wrappedKeys: isEncrypted && Array.isArray(data.wrappedKeys) ? data.wrappedKeys : [],
     attachment: data.attachment || null,
     replyTo: data.replyTo || null,
     clientId: data.clientId || null,
@@ -91,7 +120,7 @@ export const createAndDeliverMessage = async (io, userId, conversation, data) =>
     .populate('sender', 'name')
     .populate({
       path: 'replyTo',
-      select: 'text sender isDeleted attachment ciphertext iv isEncrypted',
+      select: 'text sender isDeleted attachment ciphertext iv isEncrypted wrappedKeys',
       populate: { path: 'sender', select: 'name' },
     })
     .lean();
@@ -107,8 +136,8 @@ export const createAndDeliverMessage = async (io, userId, conversation, data) =>
 
     io.to(memberIdString)
       .timeout(5000)
-      .emit('newMessage', populatedMessage, async (err) => {
-        if (!err) {
+      .emit('newMessage', populatedMessage, async (_err, responses) => {
+        if (Array.isArray(responses) && responses.length > 0) {
           await Message.updateOne(
             { _id: newMessage._id },
             { $addToSet: { deliveredTo: memberIdString } }
@@ -134,9 +163,9 @@ const initSocket = (io) => {
         return next(new Error('No token provided'));
       }
       const decoded = jwt.verify(token, process.env.JWT_SECRET);
-      const user = await User.findById(decoded.id).select('name');
-      if (!user) {
-        return next(new Error('User not found'));
+      const user = await User.findById(decoded.id).select('name tokenVersion');
+      if (!user || (decoded.tv ?? 0) !== (user.tokenVersion ?? 0)) {
+        return next(new Error('Invalid token'));
       }
       socket.userId = user._id.toString();
       socket.userName = user.name;
@@ -219,6 +248,7 @@ const initSocket = (io) => {
           ciphertext,
           iv,
           isEncrypted,
+          wrappedKeys,
         } = data || {};
         const cleanClientId =
           typeof clientId === 'string' && clientId.trim()
@@ -296,19 +326,6 @@ const initSocket = (io) => {
           }
           return;
         }
-        const payloadCheck = validateSendMessagePayload({
-          text,
-          hasAttachment: Boolean(cleanAttachment),
-          ciphertext,
-          iv,
-          isEncrypted: isEncrypted === true,
-        });
-        if (!payloadCheck.valid) {
-          if (typeof callback === 'function') {
-            return callback({ success: false, message: payloadCheck.message });
-          }
-          return;
-        }
         if (!mongoose.Types.ObjectId.isValid(conversationId)) {
           if (typeof callback === 'function') {
             return callback({ success: false, message: 'Conversation not found' });
@@ -333,6 +350,23 @@ const initSocket = (io) => {
           return;
         }
 
+        const payloadCheck = validateSendMessagePayload({
+          text,
+          hasAttachment: Boolean(cleanAttachment),
+          ciphertext,
+          iv,
+          isEncrypted: isEncrypted === true,
+          wrappedKeys,
+          isGroup: Boolean(conversation.isGroup),
+          memberIds: conversation.members,
+        });
+        if (!payloadCheck.valid) {
+          if (typeof callback === 'function') {
+            return callback({ success: false, message: payloadCheck.message });
+          }
+          return;
+        }
+
         const blockError = await getBlockError(userId, conversation);
         if (blockError) {
           if (typeof callback === 'function') {
@@ -350,7 +384,7 @@ const initSocket = (io) => {
             .populate('sender', 'name')
             .populate({
               path: 'replyTo',
-              select: 'text sender isDeleted attachment ciphertext iv isEncrypted',
+              select: 'text sender isDeleted attachment ciphertext iv isEncrypted wrappedKeys',
               populate: { path: 'sender', select: 'name' },
             })
             .lean();
@@ -378,6 +412,7 @@ const initSocket = (io) => {
           ciphertext: payloadCheck.ciphertext,
           iv: payloadCheck.iv,
           isEncrypted: payloadCheck.isEncrypted,
+          wrappedKeys: payloadCheck.wrappedKeys,
           attachment: cleanAttachment,
           replyTo: validReplyTo,
           clientId: cleanClientId,
@@ -395,22 +430,42 @@ const initSocket = (io) => {
       }
     });
 
-    // forward an existing message to 1-5 chats
+    // forward an existing message to 1-5 chats (supports per-target E2EE payloads)
     socket.on('forwardMessage', async (data, callback) => {
       try {
         if (isRateLimited(socket, 'forwardMessage', 5, 10)) {
           return callback?.({ success: false, message: 'You are forwarding too fast' });
         }
-        const { messageId, conversationIds } = data || {};
-        if (!Array.isArray(conversationIds) || conversationIds.length < 1 || conversationIds.length > 5) {
+        const { messageId } = data || {};
+        const rawTargets = Array.isArray(data?.targets)
+          ? data.targets
+          : Array.isArray(data?.conversationIds)
+            ? data.conversationIds.map((id) => ({ conversationId: id }))
+            : null;
+
+        if (!rawTargets || rawTargets.length < 1 || rawTargets.length > 5) {
           return callback?.({ success: false, message: 'Choose 1 to 5 chats' });
         }
-        const uniqueIds = [...new Set(conversationIds.map((id) => String(id)))];
-        if (
-          uniqueIds.length !== conversationIds.length ||
-          uniqueIds.some((id) => !mongoose.Types.ObjectId.isValid(id))
-        ) {
-          return callback?.({ success: false, message: 'Choose 1 to 5 chats' });
+
+        const seenIds = new Set();
+        const targetEntries = [];
+        for (const item of rawTargets) {
+          if (!item || typeof item !== 'object') {
+            return callback?.({ success: false, message: 'Choose 1 to 5 chats' });
+          }
+          const cid = item.conversationId?.toString?.().trim() || '';
+          if (!cid || !mongoose.Types.ObjectId.isValid(cid) || seenIds.has(cid)) {
+            return callback?.({ success: false, message: 'Choose 1 to 5 chats' });
+          }
+          seenIds.add(cid);
+          targetEntries.push({
+            conversationId: cid,
+            text: item.text,
+            ciphertext: item.ciphertext,
+            iv: item.iv,
+            isEncrypted: item.isEncrypted === true,
+            wrappedKeys: item.wrappedKeys,
+          });
         }
 
         if (!messageId || !mongoose.Types.ObjectId.isValid(messageId)) {
@@ -427,8 +482,10 @@ const initSocket = (io) => {
           return callback?.({ success: false, message: "You can't forward this message" });
         }
 
+        const hasAttachment = Boolean(original.attachment);
         const results = [];
-        for (const targetId of uniqueIds) {
+        for (const entry of targetEntries) {
+          const targetId = entry.conversationId;
           try {
             const targetConvo = await Conversation.findById(targetId)
               .select('members isGroup archivedBy mutedBy')
@@ -442,8 +499,55 @@ const initSocket = (io) => {
               results.push({ conversationId: targetId, success: false, message: blockError });
               continue;
             }
+
+            let payloadCheck;
+            if (original.isEncrypted && !hasAttachment) {
+              payloadCheck = validateSendMessagePayload({
+                text: entry.text,
+                hasAttachment: false,
+                ciphertext: entry.ciphertext,
+                iv: entry.iv,
+                isEncrypted: entry.isEncrypted,
+                wrappedKeys: entry.wrappedKeys,
+                isGroup: Boolean(targetConvo.isGroup),
+                memberIds: targetConvo.members,
+              });
+            } else if (!hasAttachment && entry.isEncrypted) {
+              payloadCheck = validateSendMessagePayload({
+                text: entry.text,
+                hasAttachment: false,
+                ciphertext: entry.ciphertext,
+                iv: entry.iv,
+                isEncrypted: true,
+                wrappedKeys: entry.wrappedKeys,
+                isGroup: Boolean(targetConvo.isGroup),
+                memberIds: targetConvo.members,
+              });
+            } else {
+              payloadCheck = validateSendMessagePayload({
+                text: original.text || '',
+                hasAttachment,
+                isEncrypted: false,
+                isGroup: Boolean(targetConvo.isGroup),
+                memberIds: targetConvo.members,
+              });
+            }
+
+            if (!payloadCheck.valid) {
+              results.push({
+                conversationId: targetId,
+                success: false,
+                message: payloadCheck.message,
+              });
+              continue;
+            }
+
             const forwardedMessage = await createAndDeliverMessage(io, userId, targetConvo, {
-              text: original.text || '',
+              text: payloadCheck.text,
+              ciphertext: payloadCheck.ciphertext,
+              iv: payloadCheck.iv,
+              isEncrypted: payloadCheck.isEncrypted,
+              wrappedKeys: payloadCheck.wrappedKeys,
               attachment: original.attachment || null,
               forwarded: true,
             });
@@ -467,11 +571,13 @@ const initSocket = (io) => {
         const { conversationId } = data || {};
         if (!conversationId || !mongoose.Types.ObjectId.isValid(conversationId)) return;
         const conversation = await Conversation.findById(conversationId)
-          .select('members')
+          .select('members isGroup')
           .lean();
         if (!conversation) return;
         const isMember = conversation.members.some((id) => id.toString() === userId);
         if (!isMember) return;
+        const blockError = await getBlockError(userId, conversation);
+        if (blockError) return;
         conversation.members.forEach((memberId) => {
           if (memberId.toString() !== userId) {
             io.to(memberId.toString()).emit('typing', {
@@ -492,11 +598,13 @@ const initSocket = (io) => {
         const { conversationId } = data || {};
         if (!conversationId || !mongoose.Types.ObjectId.isValid(conversationId)) return;
         const conversation = await Conversation.findById(conversationId)
-          .select('members')
+          .select('members isGroup')
           .lean();
         if (!conversation) return;
         const isMember = conversation.members.some((id) => id.toString() === userId);
         if (!isMember) return;
+        const blockError = await getBlockError(userId, conversation);
+        if (blockError) return;
         conversation.members.forEach((memberId) => {
           if (memberId.toString() !== userId) {
             io.to(memberId.toString()).emit('stopTyping', { conversationId });
@@ -568,6 +676,10 @@ const initSocket = (io) => {
           return callback?.({ success: false, message: 'Messages with files cannot be edited' });
         }
 
+        if (message.isEncrypted) {
+          return callback?.({ success: false, message: 'Encrypted messages cannot be edited' });
+        }
+
         if (Date.now() - new Date(message.createdAt).getTime() > 15 * 60 * 1000) {
           return callback?.({ success: false, message: 'You can only edit within 15 minutes' });
         }
@@ -624,6 +736,7 @@ const initSocket = (io) => {
         message.ciphertext = null;
         message.iv = null;
         message.isEncrypted = false;
+        message.wrappedKeys = [];
         message.reactions = [];
         message.starredBy = [];
         message.attachment = null;
@@ -669,6 +782,11 @@ const initSocket = (io) => {
         const { message, conversation, error } = await getMessageAndConversation(messageId, userId);
         if (error) {
           return callback?.({ success: false, message: error });
+        }
+
+        const blockError = await getBlockError(userId, conversation);
+        if (blockError) {
+          return callback?.({ success: false, message: blockError });
         }
 
         if (message.isSystem) {

@@ -14,24 +14,29 @@ import ForwardModal from '../components/ForwardModal';
 import StarredMessagesModal from '../components/StarredMessagesModal';
 import Toast from '../components/Toast';
 import ConnectionBanner from '../components/ConnectionBanner';
-import { clearDrafts } from '../utils/draftStore';
+import { clearDrafts, setDraft } from '../utils/draftStore';
+import { readStoredUser, hydrateSessionUser } from '../utils/authHelpers';
 import { getStoredTheme, applyTheme } from '../utils/themeHelpers';
 import { getAttachmentPreview } from '../utils/fileHelpers';
 import {
   ensureUserKeys,
-  encryptMessageForPeer,
+  encryptTextForConversation,
   decryptMessageRecord,
+  decryptConversationRecord,
   decryptConversationList,
-  getDirectChatPeerId,
   clearE2eeMemoryCaches,
+  invalidateConversationKeyCache,
 } from '../crypto/e2ee';
+import {
+  unlockSessionWithPassword,
+  clearKeyBackupMemory,
+} from '../crypto/keyBackup';
 import notificationSound from '../assets/text_message.mp3';
 import './Home.css';
 
 // Decrypt a list of messages (and their replyTo targets) for a conversation
 const decryptMessagesList = async (list, conversation, myUserId) => {
   if (!Array.isArray(list) || list.length === 0) return [];
-  if (conversation?.isGroup) return list;
   return Promise.all(list.map((msg) => decryptMessageRecord(msg, conversation, myUserId)));
 };
 
@@ -40,29 +45,89 @@ function Home() {
   const navigate = useNavigate();
 
   // keep logged-in user profile in state so profile edits re-render UI
-  const [currentUser, setCurrentUser] = useState(() => {
-    try {
-      const raw = localStorage.getItem('user');
-      return raw ? JSON.parse(raw) : null;
-    } catch (err) {
-      console.error('Failed to parse user profile', err);
-      return null;
-    }
-  });
+  const [currentUser, setCurrentUser] = useState(() => readStoredUser());
   const currentUserRef = useRef(currentUser);
   useEffect(() => {
     currentUserRef.current = currentUser;
   }, [currentUser]);
 
-  // Ensure E2EE keys are initialized on session hydration
-  useEffect(() => {
-    const userId = currentUser?._id;
+  const [keyState, setKeyState] = useState({
+    status: 'checking',
+    backup: null,
+    serverPublicKey: null,
+    error: '',
+  });
+  const [unlockPassword, setUnlockPassword] = useState('');
+  const [unlockError, setUnlockError] = useState('');
+  const [unlocking, setUnlocking] = useState(false);
+
+  const verifyUserKeys = useCallback(async () => {
+    const userId = currentUserRef.current?._id;
     if (!userId) return;
 
-    ensureUserKeys(userId).catch((keyError) => {
-      console.error('Failed to initialize E2EE keys:', keyError?.message || keyError);
+    setKeyState((prev) => ({ ...prev, status: 'checking', error: '' }));
+    try {
+      const result = await ensureUserKeys(userId);
+      if (result.status === 'needs_backup') {
+        setKeyState({
+          status: 'needs_backup',
+          backup: result.backup,
+          serverPublicKey: result.serverPublicKey,
+          error: '',
+        });
+      } else if (result.status === 'needs_setup') {
+        setKeyState({
+          status: 'needs_setup',
+          backup: null,
+          serverPublicKey: null,
+          error: '',
+        });
+      } else {
+        setKeyState({
+          status: 'ready',
+          backup: null,
+          serverPublicKey: null,
+          error: '',
+        });
+      }
+    } catch (keyError) {
+      setKeyState({
+        status: 'error',
+        backup: null,
+        serverPublicKey: null,
+        error:
+          keyError?.response?.data?.message ||
+          keyError?.message ||
+          'Failed to verify encryption keys.',
+      });
+    }
+  }, []);
+
+  // Hydrate missing/corrupted stored user via /api/auth/me, then verify E2EE keys
+  useEffect(() => {
+    let active = true;
+
+    if (currentUser?._id) {
+      verifyUserKeys();
+      return () => {
+        active = false;
+      };
+    }
+
+    hydrateSessionUser().then((result) => {
+      if (!active) return;
+      if (result.status === 'ok' && result.user) {
+        setCurrentUser(result.user);
+        return;
+      }
+      disconnectSocket();
+      navigate('/login', { replace: true });
     });
-  }, [currentUser?._id]);
+
+    return () => {
+      active = false;
+    };
+  }, [currentUser?._id, verifyUserKeys, navigate]);
 
   // state: conversations list and active conversation
   const [conversations, setConversations] = useState([]);
@@ -219,8 +284,10 @@ function Home() {
     document.title = totalUnread > 0 ? `(${totalUnread}) Chat App` : 'Chat App';
   }, [conversations]);
 
-  // fetch user conversations on load
+  // fetch user conversations on load once encryption key is ready
   useEffect(() => {
+    if (keyState.status !== 'ready') return;
+
     const fetchConversations = async () => {
       try {
         const response = await api.get('/conversations');
@@ -253,11 +320,13 @@ function Home() {
         const list = Array.isArray(res.data) ? res.data : [];
         setBlockedIds(list.map((u) => (u._id || u)?.toString()).filter(Boolean));
       })
-      .catch(() => {});
-  }, []);
+      .catch(() => { });
+  }, [keyState.status]);
 
-  // connect socket and listen for real-time events
+  // connect socket and listen for real-time events once encryption key is ready
   useEffect(() => {
+    if (keyState.status !== 'ready') return;
+
     const token = localStorage.getItem('token');
     if (!token) return;
 
@@ -402,15 +471,20 @@ function Home() {
     });
 
     // new conversation event (e.g. newly created groups)
-    activeSocket.on('newConversation', (newConversation) => {
+    activeSocket.on('newConversation', async (newConversation) => {
+      const preparedConversation = await decryptConversationRecord(
+        newConversation,
+        currentUserRef.current?._id
+      );
+
       setConversations((prevConversations) => {
         const alreadyExists = prevConversations.some(
-          (c) => c._id === newConversation._id
+          (c) => c._id === preparedConversation._id
         );
         if (alreadyExists) return prevConversations;
 
         const groupWithUnread = {
-          ...newConversation,
+          ...preparedConversation,
           unreadCount: 0,
         };
 
@@ -447,7 +521,10 @@ function Home() {
               .get('/conversations')
               .then((res) => {
                 const list = Array.isArray(res.data) ? res.data : [];
-                setConversations(list);
+                return decryptConversationList(list, currentUserRef.current?._id);
+              })
+              .then((decrypted) => {
+                setConversations(decrypted);
               })
               .catch((err) => console.error('Failed to reload conversations:', err));
             return prevConversations;
@@ -552,7 +629,7 @@ function Home() {
         // play notification sound if chat is not open or tab is hidden, and sound is on
         if ((!isCurrentChat || document.hidden) && soundOnRef.current) {
           audioRef.current.currentTime = 0;
-          audioRef.current.play().catch(() => {});
+          audioRef.current.play().catch(() => { });
         }
 
         // browser notification when tab is hidden
@@ -640,18 +717,26 @@ function Home() {
     });
 
     // update conversation on group rename, member changes, or admin promotion
-    activeSocket.on('conversationUpdated', (updatedConvo) => {
+    activeSocket.on('conversationUpdated', async (updatedConvo) => {
       const updatedId = (updatedConvo._id || updatedConvo.id)?.toString();
+      if (updatedId) {
+        invalidateConversationKeyCache(updatedId);
+      }
+      const decryptedConvo = await decryptConversationRecord(
+        updatedConvo,
+        currentUserRef.current?._id
+      );
+
       setConversations((prev) =>
         prev.map((c) =>
           (c._id || c.id)?.toString() === updatedId
             ? {
-                ...updatedConvo,
-                unreadCount: c.unreadCount || 0,
-                isPinned: c.isPinned ?? false,
-                isMuted: c.isMuted ?? false,
-                isArchived: c.isArchived ?? false,
-              }
+              ...decryptedConvo,
+              unreadCount: c.unreadCount || 0,
+              isPinned: c.isPinned ?? false,
+              isMuted: c.isMuted ?? false,
+              isArchived: c.isArchived ?? false,
+            }
             : c
         )
       );
@@ -659,12 +744,12 @@ function Home() {
       setSelectedConversation((prev) =>
         prev && (prev._id || prev.id)?.toString() === updatedId
           ? {
-              ...updatedConvo,
-              unreadCount: prev.unreadCount || 0,
-              isPinned: prev.isPinned ?? false,
-              isMuted: prev.isMuted ?? false,
-              isArchived: prev.isArchived ?? false,
-            }
+            ...decryptedConvo,
+            unreadCount: prev.unreadCount || 0,
+            isPinned: prev.isPinned ?? false,
+            isMuted: prev.isMuted ?? false,
+            isArchived: prev.isArchived ?? false,
+          }
           : prev
       );
     });
@@ -685,9 +770,9 @@ function Home() {
         const updatedLastMessage =
           lastSenderId === targetId && typeof convo.lastMessage?.sender === 'object'
             ? {
-                ...convo.lastMessage,
-                sender: { ...convo.lastMessage.sender, name },
-              }
+              ...convo.lastMessage,
+              sender: { ...convo.lastMessage.sender, name },
+            }
             : convo.lastMessage;
 
         return {
@@ -728,6 +813,9 @@ function Home() {
     // remove group when current user is removed by an admin
     activeSocket.on('removedFromGroup', ({ conversationId }) => {
       const targetId = conversationId?.toString();
+      if (targetId) {
+        invalidateConversationKeyCache(targetId);
+      }
       setConversations((prev) =>
         prev.filter((c) => (c._id || c.id)?.toString() !== targetId)
       );
@@ -848,7 +936,7 @@ function Home() {
       activeSocket.off('messageReacted');
       activeSocket.off('messageStarred');
     };
-    }, [showToast, navigate]);
+  }, [keyState.status, showToast, navigate]);
 
   // fetch latest 30 messages and mark as read via socket when conversation is selected
   useEffect(() => {
@@ -1062,13 +1150,13 @@ function Home() {
             ? { text: tempMessage.text }
             : {}),
           ...(response.message.replyTo?.isEncrypted &&
-          typeof tempMessage.replyTo?.text === 'string'
+            typeof tempMessage.replyTo?.text === 'string'
             ? {
-                replyTo: {
-                  ...response.message.replyTo,
-                  text: tempMessage.replyTo.text,
-                },
-              }
+              replyTo: {
+                ...response.message.replyTo,
+                text: tempMessage.replyTo.text,
+              },
+            }
             : {}),
           tempId: clientId,
         };
@@ -1094,36 +1182,24 @@ function Home() {
       });
   };
 
-  // Encrypt 1-to-1 text messages (falling back to plaintext only when recipient lacks a public key)
+  // Encrypt 1-to-1 and group text messages (falling back to plaintext only when no recipient has a public key)
   const prepareAndEmitMessage = async (tempMessage) => {
     const { tempId, sendMeta } = tempMessage;
     if (!sendMeta) return;
 
     const { conversation, text, replyToId, attachment } = sendMeta;
     const myId = currentUserRef.current?._id;
-    const isDirectText = !conversation?.isGroup && !attachment && Boolean(text);
-    const peerId = isDirectText ? getDirectChatPeerId(conversation, myId) : null;
+    const isTextOnly = Boolean(conversation?._id && !attachment && text && myId);
 
     let payload;
-    if (isDirectText && peerId && myId) {
+    if (isTextOnly) {
       try {
-        const encryptedResult = await encryptMessageForPeer(myId, peerId, text);
-        if (encryptedResult.isEncrypted) {
-          payload = {
-            conversationId: conversation._id,
-            ciphertext: encryptedResult.ciphertext,
-            iv: encryptedResult.iv,
-            isEncrypted: true,
-            ...(replyToId ? { replyTo: replyToId } : {}),
-          };
-        } else {
-          payload = {
-            conversationId: conversation._id,
-            text,
-            isEncrypted: false,
-            ...(replyToId ? { replyTo: replyToId } : {}),
-          };
-        }
+        const encryptedResult = await encryptTextForConversation(myId, conversation, text);
+        payload = {
+          conversationId: conversation._id,
+          ...encryptedResult,
+          ...(replyToId ? { replyTo: replyToId } : {}),
+        };
       } catch (encError) {
         console.error('Failed to encrypt message:', encError?.message || encError);
         setMessages((prev) =>
@@ -1226,13 +1302,54 @@ function Home() {
 
 
 
-  // delete 1-to-1 chat for current user only
+  // clear 1-to-1 chat history for current user only
+  const handleClearChat = async (id) => {
+    try {
+      await api.put(`/conversations/${id}/clear`);
+      if (selectedConversationRef.current?._id === id) {
+        messagesRef.current = [];
+        hasMoreRef.current = false;
+        loadingOlderRef.current = false;
+        setMessages([]);
+        setHasMore(false);
+        setLoadingOlder(false);
+      }
+      setConversations((prev) =>
+        prev.map((c) =>
+          c._id === id ? { ...c, lastMessage: null, unreadCount: 0 } : c
+        )
+      );
+      setSelectedConversation((prev) =>
+        prev && prev._id === id
+          ? { ...prev, lastMessage: null, unreadCount: 0 }
+          : prev
+      );
+    } catch (error) {
+      showToast(error.response?.data?.message || 'Failed to clear chat');
+    }
+  };
+
+  // soft-delete a 1-to-1 or group chat for current user only without deleting from database
   const handleDeleteChat = async (id) => {
     try {
-      await api.delete(`/conversations/${id}`);
-      setConversations((prev) => prev.filter((c) => c._id !== id));
-      setSelectedConversation(null);
-      setMessages([]);
+      await api.put(`/conversations/${id}/delete`);
+      setDraft(id, '');
+      setConversations((prev) =>
+        prev.filter((c) => (c._id || c.id)?.toString() !== id?.toString())
+      );
+      if (selectedConversationRef.current?._id?.toString() === id?.toString()) {
+        messagesRef.current = [];
+        hasMoreRef.current = false;
+        loadingOlderRef.current = false;
+        setSelectedConversation(null);
+        setMessages([]);
+        setLoadedConversationId(null);
+        setHasMore(false);
+        setLoadingOlder(false);
+        setGroupInfoOpen(false);
+        setAddMembersOpen(false);
+      }
+      showToast('Chat deleted', 'success');
     } catch (error) {
       showToast(error.response?.data?.message || 'Failed to delete chat');
     }
@@ -1256,7 +1373,8 @@ function Home() {
     setGroupInfoOpen(true);
     try {
       const response = await api.get('/conversations');
-      const list = Array.isArray(response.data) ? response.data : [];
+      const rawList = Array.isArray(response.data) ? response.data : [];
+      const list = await decryptConversationList(rawList, currentUserRef.current?._id);
       setConversations(list);
       const activeId = selectedConversationRef.current?._id?.toString();
       if (activeId) {
@@ -1299,6 +1417,8 @@ function Home() {
       setSelectedConversation((prev) =>
         prev && prev._id === conversation._id ? { ...prev, isMuted } : prev
       );
+      const label = conversation.isGroup ? 'Group' : 'Chat';
+      showToast(isMuted ? `${label} muted` : `${label} unmuted`, 'success');
     } catch (error) {
       showToast(error.response?.data?.message || 'Failed to mute chat');
     }
@@ -1346,14 +1466,20 @@ function Home() {
     });
 
   // Update local chats and open thread after forwarding completes
-  const handleForwardDone = (results = []) => {
+  const handleForwardDone = (results = [], forwardedText = '') => {
     setForwardingMessage(null);
     const succeeded = results.filter((r) => r.success && r.message);
     const failedCount = results.length - succeeded.length;
 
     if (succeeded.length > 0) {
       const byConvo = new Map(
-        succeeded.map((r) => [r.conversationId?.toString(), r.message])
+        succeeded.map((r) => {
+          const msg =
+            r.message?.isEncrypted && !r.message?.attachment && forwardedText
+              ? { ...r.message, text: forwardedText }
+              : r.message;
+          return [r.conversationId?.toString(), msg];
+        })
       );
       const activeId = selectedConversationRef.current?._id?.toString();
 
@@ -1388,7 +1514,7 @@ function Home() {
 
     if (succeeded.length > 0 && failedCount === 0) {
       showToast(
-        succeeded.length === 1  
+        succeeded.length === 1
           ? 'Message forwarded'
           : `Forwarded to ${succeeded.length} chats`,
         'success'
@@ -1460,7 +1586,11 @@ function Home() {
   const handleMessageUser = async (userId) => {
     try {
       const response = await api.post('/conversations', { userId });
-      handleSelectConversation(response.data);
+      const decryptedConvo = await decryptConversationRecord(
+        response.data,
+        currentUserRef.current?._id
+      );
+      handleSelectConversation(decryptedConvo);
       setProfileUserId(null);
       setGroupInfoOpen(false);
       setAddMembersOpen(false);
@@ -1469,10 +1599,11 @@ function Home() {
     }
   };
 
-  // handle user logout
+  // handle user logout (keeps server key backup intact and clears in-memory derived keys)
   const handleLogout = () => {
     clearDrafts();
     clearE2eeMemoryCaches();
+    clearKeyBackupMemory();
     disconnectSocket();
     localStorage.removeItem('token');
     localStorage.removeItem('user');
@@ -1481,15 +1612,130 @@ function Home() {
 
   const profileConversation = profileUserId
     ? conversations.find(
-        (c) =>
-          !c.isGroup &&
-          (c.members || []).some((m) => (m?._id || m)?.toString() === profileUserId)
-      ) || null
+      (c) =>
+        !c.isGroup &&
+        (c.members || []).some((m) => (m?._id || m)?.toString() === profileUserId)
+    ) || null
     : null;
+
+  const handlePasswordUnlock = async (e) => {
+    e.preventDefault();
+    if (!currentUser?._id || !currentUser?.email || unlocking) return;
+    if (!unlockPassword) {
+      setUnlockError('Password is required');
+      return;
+    }
+
+    setUnlockError('');
+    setUnlocking(true);
+    try {
+      await unlockSessionWithPassword(
+        currentUser._id,
+        currentUser.email,
+        unlockPassword,
+        keyState
+      );
+      setUnlockPassword('');
+      setKeyState({ status: 'ready', backup: null, serverPublicKey: null, error: '' });
+    } catch (err) {
+      setUnlockError(
+        err?.response?.data?.message ||
+        err?.message ||
+        'Unable to unlock encrypted chats. Please check your password.'
+      );
+    } finally {
+      setUnlocking(false);
+    }
+  };
 
   const messagesLoading = Boolean(
     selectedConversation?._id && loadedConversationId !== selectedConversation._id
   );
+
+  if (keyState.status !== 'ready') {
+    return (
+      <div className="home-key-gate">
+        {keyState.status === 'checking' && (
+          <div className="home-key-gate-card">
+            <span className="server-status-spinner" aria-hidden="true" />
+            <p className="home-key-gate-text">Verifying your encryption keys...</p>
+            <div className="home-key-gate-actions">
+              <button
+                type="button"
+                className="modal-btn-secondary"
+                onClick={handleLogout}
+              >
+                Log out
+              </button>
+            </div>
+          </div>
+        )}
+
+        {keyState.status === 'error' && (
+          <div className="home-key-gate-card">
+            <h2 className="home-key-gate-title">Unable to unlock chats</h2>
+            <p className="home-key-gate-text">{keyState.error}</p>
+            <div className="home-key-gate-actions">
+              <button
+                type="button"
+                className="modal-btn-secondary"
+                onClick={handleLogout}
+              >
+                Log out
+              </button>
+              <button
+                type="button"
+                className="modal-btn-primary"
+                onClick={verifyUserKeys}
+              >
+                Retry
+              </button>
+            </div>
+          </div>
+        )}
+
+        {(keyState.status === 'needs_backup' || keyState.status === 'needs_setup') && (
+          <form className="home-key-gate-card" onSubmit={handlePasswordUnlock} noValidate>
+            <h2 className="home-key-gate-title">Unlock encrypted chats</h2>
+            <p className="home-key-gate-text">
+              Enter your account password to restore your encryption key on this browser.
+            </p>
+            <input
+              type="password"
+              className="modal-input"
+              placeholder="Enter your password"
+              value={unlockPassword}
+              onChange={(e) => {
+                setUnlockPassword(e.target.value);
+                if (unlockError) setUnlockError('');
+              }}
+              autoFocus
+            />
+            {unlockError && (
+              <p className="home-key-gate-error" role="alert">{unlockError}</p>
+            )}
+            <div className="home-key-gate-actions">
+              <button
+                type="button"
+                className="modal-btn-secondary"
+                onClick={handleLogout}
+                disabled={unlocking}
+              >
+                Log out
+              </button>
+              <button
+                type="submit"
+                className="modal-btn-primary"
+                disabled={unlocking}
+              >
+                {unlocking ? 'Unlocking...' : 'Unlock'}
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div
@@ -1513,8 +1759,8 @@ function Home() {
           soundOn={soundOn}
           onToggleSound={handleToggleSound}
           onTogglePin={handleTogglePin}
-          onToggleMute={handleToggleMute}
           onToggleArchive={handleToggleArchive}
+          onDeleteChat={handleDeleteChat}
           onOpenStarred={() => setStarredOpen(true)}
           onOpenMyProfile={() => setMyProfileOpen(true)}
           socketStatus={socketStatus}
@@ -1543,7 +1789,9 @@ function Home() {
             setHasMore(false);
             setLoadingOlder(false);
           }}
+          onClearChat={handleClearChat}
           onDeleteChat={handleDeleteChat}
+          onLeaveGroup={handleLeaveGroup}
           onOpenGroupInfo={handleOpenGroupInfo}
           onOpenUserProfile={handleOpenUserProfile}
           hasMore={selectedConversation ? hasMore : false}
@@ -1554,8 +1802,19 @@ function Home() {
           socket={socket}
           onNotify={showToast}
           blockedIds={blockedIds}
+          onBlock={handleBlock}
           onUnblock={handleUnblock}
-          onForwardMessage={(msg) => setForwardingMessage(msg)}
+          onToggleMute={handleToggleMute}
+          onForwardMessage={(msg) => {
+            if (
+              msg?.decryptionFailed ||
+              (msg?.isEncrypted && !msg?.attachment && !(typeof msg?.text === 'string' && msg.text.trim()))
+            ) {
+              showToast('Encrypted message could not be decrypted and cannot be forwarded');
+              return;
+            }
+            setForwardingMessage(msg);
+          }}
           onToggleStar={handleToggleStar}
           typingUser={
             selectedConversation && typingInfo?.conversationId === selectedConversation._id

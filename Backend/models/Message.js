@@ -19,6 +19,28 @@ const attachmentSchema = new mongoose.Schema(
   { _id: false }
 );
 
+// Per-recipient wrapped AES-GCM message key for encrypted group messages
+const wrappedKeySchema = new mongoose.Schema(
+  {
+    userId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      required: true,
+    },
+    wrappedKey: {
+      type: String,
+      required: true,
+      maxlength: [256, 'Wrapped key is too large'],
+    },
+    iv: {
+      type: String,
+      required: true,
+      maxlength: [128, 'Invalid wrapped key initialization vector'],
+    },
+  },
+  { _id: false }
+);
+
 const messageSchema = new mongoose.Schema(
   {
     // Conversation reference
@@ -59,6 +81,12 @@ const messageSchema = new mongoose.Schema(
     isEncrypted: {
       type: Boolean,
       default: false,
+    },
+
+    // Per-member wrapped message keys (for encrypted group text messages)
+    wrappedKeys: {
+      type: [wrappedKeySchema],
+      default: [],
     },
 
     // Optional image or file attachment

@@ -1,9 +1,8 @@
 import { useState, useEffect, useRef } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { Eye, EyeOff } from 'lucide-react';
-import api from '../api/api';
 import useServerStatus from '../hooks/useServerStatus';
-import { ensureUserKeys } from '../crypto/e2ee';
+import { loginWithKeys } from '../crypto/keyBackup';
 import './Login.css';
 
 /**
@@ -56,8 +55,6 @@ function Login() {
     // Validate password
     if (!password) {
       currentErrors.password = 'Password is required';
-    } else if (password.length < 6) {
-      currentErrors.password = 'Password must be at least 6 characters';
     }
 
     setErrors(currentErrors);
@@ -82,29 +79,16 @@ function Login() {
     }, 3000);
 
     try {
-      // Send login request to backend
-      const response = await api.post('/auth/login', {
-        email: email.trim(),
-        password: password,
-      });
-
-      // Save token and user information to localStorage
-      localStorage.setItem('token', response.data.token);
-      localStorage.setItem('user', JSON.stringify(response.data.user));
-
-      // Initialize E2EE key pair in IndexedDB and upload public key
-      try {
-        await ensureUserKeys(response.data.user?._id);
-      } catch (keyError) {
-        console.error('Failed to initialize E2EE keys:', keyError?.message || keyError);
-      }
-
-      // Redirect to home page
+      await loginWithKeys(email, password);
       navigate('/home');
     } catch (error) {
+      localStorage.removeItem('token');
+      localStorage.removeItem('user');
       // Capture error message from server response or fallback to generic message
       const errorMessage =
-        error.response?.data?.message || 'Login failed. Please check your credentials.';
+        error.response?.data?.message ||
+        error.message ||
+        'Login failed. Please check your credentials.';
       setServerError(errorMessage);
     } finally {
       if (slowTimerRef.current) clearTimeout(slowTimerRef.current);

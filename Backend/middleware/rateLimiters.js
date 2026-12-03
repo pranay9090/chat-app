@@ -37,3 +37,39 @@ export const passwordLimiter = rateLimit({
   legacyHeaders: false,
   message: { message: 'Too many attempts. Try again in 15 minutes.' },
 });
+
+// Limit E2EE public key updates per IP
+export const publicKeyLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { message: 'Too many key updates. Please try again later.' },
+});
+
+// Limit E2EE key backup updates per IP
+export const keyBackupLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { message: 'Too many key backup requests. Please try again later.' },
+});
+
+// Limit user directory searches per IP
+export const userSearchLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { message: 'Too many search requests. Please slow down.' },
+});
+
+// Limit group creation per IP
+export const createGroupLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { message: 'Too many groups created. Please try again later.' },
+});

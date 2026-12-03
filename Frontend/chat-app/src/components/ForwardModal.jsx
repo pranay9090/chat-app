@@ -2,6 +2,7 @@ import { useState, useMemo, useEffect } from 'react';
 import { X, Search, Check, Forward } from 'lucide-react';
 import Avatar from './Avatar';
 import { getSocket } from '../socket';
+import { buildForwardPayloads } from '../crypto/e2ee';
 import {
   getOtherMember,
   getChatName,
@@ -28,6 +29,13 @@ function ForwardModal({ message, conversations, myId, onlineUserIds, onClose, on
     return () => window.removeEventListener('keydown', handleKey);
   }, [onClose, sending]);
 
+  const isUndecryptable = Boolean(
+    message?.decryptionFailed ||
+    (message?.isEncrypted &&
+      !message?.attachment &&
+      !(typeof message?.text === 'string' && message.text.trim()))
+  );
+
   const previewText = useMemo(() => {
     return getAttachmentPreview(message) || 'Message';
   }, [message]);
@@ -41,7 +49,7 @@ function ForwardModal({ message, conversations, myId, onlineUserIds, onClose, on
   }, [conversations, myId, query]);
 
   const toggleSelect = (convoId) => {
-    if (sending) return;
+    if (sending || isUndecryptable) return;
     setError('');
     setSelectedIds((prev) => {
       if (prev.includes(convoId)) {
@@ -55,8 +63,13 @@ function ForwardModal({ message, conversations, myId, onlineUserIds, onClose, on
     });
   };
 
-  const handleSubmit = () => {
+  const handleSubmit = async () => {
     if (selectedIds.length === 0 || sending) return;
+    if (isUndecryptable) {
+      setError('Encrypted message could not be decrypted and cannot be forwarded');
+      return;
+    }
+
     const socket = getSocket();
     if (!socket) {
       setError('Not connected to server');
@@ -65,11 +78,29 @@ function ForwardModal({ message, conversations, myId, onlineUserIds, onClose, on
 
     setSending(true);
     setError('');
+
+    let targets;
+    let forwardedText = '';
+    try {
+      const selectedConversations = selectedIds
+        .map((id) =>
+          (conversations || []).find((c) => (c._id || c.id)?.toString() === id?.toString())
+        )
+        .filter(Boolean);
+      const built = await buildForwardPayloads(myId, message, selectedConversations);
+      targets = built.targets;
+      forwardedText = built.forwardedText;
+    } catch (encError) {
+      setSending(false);
+      setError(encError?.message || 'Failed to encrypt message for forwarding');
+      return;
+    }
+
     socket.emit(
       'forwardMessage',
       {
         messageId: message._id || message.id,
-        conversationIds: selectedIds,
+        targets,
       },
       (response) => {
         setSending(false);
@@ -77,7 +108,7 @@ function ForwardModal({ message, conversations, myId, onlineUserIds, onClose, on
           setError(response?.message || 'Failed to forward message');
           return;
         }
-        onDone(response.results || []);
+        onDone(response.results || [], forwardedText);
       }
     );
   };
@@ -118,7 +149,13 @@ function ForwardModal({ message, conversations, myId, onlineUserIds, onClose, on
             />
           </div>
 
-          {error && <div className="forward-error">{error}</div>}
+          {(isUndecryptable || error) && (
+            <div className="forward-error" role="alert">
+              {isUndecryptable
+                ? 'Encrypted message could not be decrypted and cannot be forwarded'
+                : error}
+            </div>
+          )}
 
           <div className="forward-chat-list">
             {filteredConversations.length === 0 ? (
@@ -186,7 +223,7 @@ function ForwardModal({ message, conversations, myId, onlineUserIds, onClose, on
               type="button"
               className="modal-btn-primary forward-send-btn"
               onClick={handleSubmit}
-              disabled={selectedIds.length === 0 || sending}
+              disabled={selectedIds.length === 0 || sending || isUndecryptable}
             >
               <Forward size={15} strokeWidth={1.75} />
               <span>{sending ? 'Sending...' : 'Forward'}</span>

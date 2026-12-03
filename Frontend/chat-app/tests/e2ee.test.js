@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   generateKeyPair,
+  toNonExtractablePrivateKey,
   exportPublicKey,
   importPublicKey,
   savePrivateKey,
@@ -21,6 +22,23 @@ import {
   clearE2eeMemoryCaches,
   UNABLE_TO_DECRYPT_TEXT,
 } from '../src/crypto/e2ee.js';
+import {
+  deriveEmailSalt,
+  deriveKeys,
+  wrapPrivateKey,
+  unwrapPrivateKey,
+  registerWithKeys,
+  loginWithKeys,
+  changePasswordWithKeys,
+} from '../src/crypto/keyBackup.js';
+
+const provisionTestKeys = async (userId, uploadPublicKey) => {
+  const pair = await generateKeyPair();
+  const jwk = await exportPublicKey(pair.publicKey);
+  await savePrivateKey(userId, pair.privateKey, jwk);
+  await uploadPublicKey(jwk);
+  return { status: 'created', publicKey: jwk };
+};
 import { searchDecryptedMessages } from '../src/utils/chatHelpers.js';
 import { getAttachmentPreview } from '../src/utils/fileHelpers.js';
 
@@ -176,59 +194,47 @@ test('IndexedDB key helpers isolate private keys by userId', async () => {
   assert.equal(await getPrivateKey('user-2'), kp2.privateKey);
 });
 
-test('ensureUserKeys generates/uploads once, skips existing keys, and rolls back on upload failure', async () => {
+test('ensureUserKeys checks local key, detects server mismatch, handles backup vs 404, and preserves legacy local keys', async () => {
   globalThis.indexedDB = createIndexedDBMock();
+  clearE2eeMemoryCaches();
 
-  const uploaded = [];
-  const first = await ensureUserKeys('user-100', {
-    uploadPublicKey: async (jwk) => {
-      uploaded.push(jwk);
-    },
-  });
+  const serverKeys = new Map();
+  const serverBackups = new Map();
+  let publicUploads = 0;
 
-  assert.equal(first.status, 'created');
-  assert.equal(uploaded.length, 1);
-  assert.equal('d' in uploaded[0], false);
-  assert.equal(await hasPrivateKey('user-100'), true);
+  const uploadPublicKey = async (jwk) => {
+    publicUploads += 1;
+    serverKeys.set('user-100', { userId: 'user-100', publicKey: jwk, keyUpdatedAt: `t-${publicUploads}` });
+  };
+  const fetchPublicKey = async (userId) =>
+    serverKeys.get(userId) || { userId, publicKey: null, keyUpdatedAt: null };
+  const fetchKeyBackup = async () => serverBackups.get('user-100') || null;
 
-  // Subsequent calls should reuse existing key without re-uploading
-  const second = await ensureUserKeys('user-100', {
-    uploadPublicKey: async (jwk) => {
-      uploaded.push(jwk);
-    },
-  });
-  assert.equal(second.status, 'existing');
-  assert.equal(uploaded.length, 1);
+  // Missing local key + 404 backup returns needs_setup without generating or uploading keys
+  const missingResult = await ensureUserKeys('user-100', { fetchPublicKey, fetchKeyBackup });
+  assert.equal(missingResult.status, 'needs_setup');
+  assert.equal(publicUploads, 0);
+  assert.equal(await hasPrivateKey('user-100'), false);
 
-  // Concurrent calls for a new user should only generate and upload once
-  let concurrentUploads = 0;
-  const [c1, c2] = await Promise.all([
-    ensureUserKeys('user-200', {
-      uploadPublicKey: async () => {
-        concurrentUploads += 1;
-      },
-    }),
-    ensureUserKeys('user-200', {
-      uploadPublicKey: async () => {
-        concurrentUploads += 1;
-      },
-    }),
-  ]);
-  assert.equal(concurrentUploads, 1);
-  assert.equal(c1.status, 'created');
-  assert.equal(c2.status, 'created');
+  // Legacy user with matching local key and no server backup stays existing without prompt
+  await provisionTestKeys('user-100', uploadPublicKey);
+  const legacyResult = await ensureUserKeys('user-100', { uploadPublicKey, fetchPublicKey, fetchKeyBackup });
+  assert.equal(legacyResult.status, 'existing');
+  assert.equal(publicUploads, 1);
 
-  // Upload failure should roll back IndexedDB private key
-  await assert.rejects(
-    () =>
-      ensureUserKeys('user-300', {
-        uploadPublicKey: async () => {
-          throw new Error('Network error');
-        },
-      }),
-    /Network error/
-  );
-  assert.equal(await hasPrivateKey('user-300'), false);
+  // If server has a backup and a different publicKey, mismatched local key falls through to needs_backup without overwriting publicKey
+  const otherPair = await generateKeyPair(true);
+  const otherJwk = await exportPublicKey(otherPair.publicKey);
+  const { encKey } = await deriveKeys('strong-password-123', 'user100@example.com');
+  const { keySalt } = await deriveEmailSalt('user100@example.com');
+  const otherBackup = await wrapPrivateKey(otherPair.privateKey, encKey, keySalt);
+  serverKeys.set('user-100', { userId: 'user-100', publicKey: otherJwk, keyUpdatedAt: 't-other' });
+  serverBackups.set('user-100', otherBackup);
+
+  const mismatchResult = await ensureUserKeys('user-100', { uploadPublicKey, fetchPublicKey, fetchKeyBackup });
+  assert.equal(mismatchResult.status, 'needs_backup');
+  assert.equal(publicUploads, 1);
+  assert.deepEqual(serverKeys.get('user-100').publicKey, otherJwk);
 });
 
 test('deriveSharedAesKey derives symmetric key and encryptText/decryptText round-trip with unique IVs', async () => {
@@ -293,15 +299,11 @@ test('encryptMessageForPeer and decryptMessageForPeer handle E2EE, legacy fallba
   clearE2eeMemoryCaches();
 
   const publishedKeys = new Map();
-  await ensureUserKeys('alice-id', {
-    uploadPublicKey: async (jwk) => {
-      publishedKeys.set('alice-id', { userId: 'alice-id', publicKey: jwk, keyUpdatedAt: 't1' });
-    },
+  await provisionTestKeys('alice-id', async (jwk) => {
+    publishedKeys.set('alice-id', { userId: 'alice-id', publicKey: jwk, keyUpdatedAt: 't1' });
   });
-  await ensureUserKeys('bob-id', {
-    uploadPublicKey: async (jwk) => {
-      publishedKeys.set('bob-id', { userId: 'bob-id', publicKey: jwk, keyUpdatedAt: 't1' });
-    },
+  await provisionTestKeys('bob-id', async (jwk) => {
+    publishedKeys.set('bob-id', { userId: 'bob-id', publicKey: jwk, keyUpdatedAt: 't1' });
   });
 
   let fetchCount = 0;
@@ -362,15 +364,11 @@ test('decryptConversationList decrypts 1-to-1 lastMessage previews with safe fal
   clearE2eeMemoryCaches();
 
   const publishedKeys = new Map();
-  await ensureUserKeys('alice-c', {
-    uploadPublicKey: async (jwk) => {
-      publishedKeys.set('alice-c', { userId: 'alice-c', publicKey: jwk, keyUpdatedAt: 'k1' });
-    },
+  await provisionTestKeys('alice-c', async (jwk) => {
+    publishedKeys.set('alice-c', { userId: 'alice-c', publicKey: jwk, keyUpdatedAt: 'k1' });
   });
-  await ensureUserKeys('bob-c', {
-    uploadPublicKey: async (jwk) => {
-      publishedKeys.set('bob-c', { userId: 'bob-c', publicKey: jwk, keyUpdatedAt: 'k1' });
-    },
+  await provisionTestKeys('bob-c', async (jwk) => {
+    publishedKeys.set('bob-c', { userId: 'bob-c', publicKey: jwk, keyUpdatedAt: 'k1' });
   });
 
   const fetchPublicKey = async (userId) =>
@@ -446,15 +444,11 @@ test('decryptMessageRecord decrypts 1-to-1 replyTo quotes and handles search ove
   clearE2eeMemoryCaches();
 
   const publishedKeys = new Map();
-  await ensureUserKeys('alice-r', {
-    uploadPublicKey: async (jwk) => {
-      publishedKeys.set('alice-r', { userId: 'alice-r', publicKey: jwk, keyUpdatedAt: 'k1' });
-    },
+  await provisionTestKeys('alice-r', async (jwk) => {
+    publishedKeys.set('alice-r', { userId: 'alice-r', publicKey: jwk, keyUpdatedAt: 'k1' });
   });
-  await ensureUserKeys('bob-r', {
-    uploadPublicKey: async (jwk) => {
-      publishedKeys.set('bob-r', { userId: 'bob-r', publicKey: jwk, keyUpdatedAt: 'k1' });
-    },
+  await provisionTestKeys('bob-r', async (jwk) => {
+    publishedKeys.set('bob-r', { userId: 'bob-r', publicKey: jwk, keyUpdatedAt: 'k1' });
   });
 
   const fetchPublicKey = async (userId) =>
@@ -547,21 +541,18 @@ test('Phase 4 key lifecycle: peer key rotation invalidates caches, cleared Index
   let aliceUploadCount = 0;
   let bobUploadCount = 0;
 
-  await ensureUserKeys('alice-p4', {
-    uploadPublicKey: async (jwk) => {
-      aliceUploadCount += 1;
-      serverKeys.set('alice-p4', { userId: 'alice-p4', publicKey: jwk, keyUpdatedAt: '2026-11-30T10:00:00Z' });
-    },
+  await provisionTestKeys('alice-p4', async (jwk) => {
+    aliceUploadCount += 1;
+    serverKeys.set('alice-p4', { userId: 'alice-p4', publicKey: jwk, keyUpdatedAt: '2026-11-30T10:00:00Z' });
   });
-  await ensureUserKeys('bob-p4', {
-    uploadPublicKey: async (jwk) => {
-      bobUploadCount += 1;
-      serverKeys.set('bob-p4', { userId: 'bob-p4', publicKey: jwk, keyUpdatedAt: '2026-11-30T10:00:00Z' });
-    },
+  await provisionTestKeys('bob-p4', async (jwk) => {
+    bobUploadCount += 1;
+    serverKeys.set('bob-p4', { userId: 'bob-p4', publicKey: jwk, keyUpdatedAt: '2026-11-30T10:00:00Z' });
   });
 
   // Calling ensureUserKeys again when local key exists must NOT trigger duplicate uploads
   const repeatEnsure = await ensureUserKeys('alice-p4', {
+    fetchPublicKey: async (uid) => serverKeys.get(uid),
     uploadPublicKey: async () => {
       aliceUploadCount += 1;
     },
@@ -588,11 +579,9 @@ test('Phase 4 key lifecycle: peer key rotation invalidates caches, cleared Index
   await savePrivateKey('alice-p4', aliceSavedPrivate);
 
   // Bob generates a fresh keypair on his new browser and uploads new public key
-  const bobNewEnsure = await ensureUserKeys('bob-p4', {
-    uploadPublicKey: async (jwk) => {
-      bobUploadCount += 1;
-      serverKeys.set('bob-p4', { userId: 'bob-p4', publicKey: jwk, keyUpdatedAt: '2026-11-30T11:00:00Z' });
-    },
+  const bobNewEnsure = await provisionTestKeys('bob-p4', async (jwk) => {
+    bobUploadCount += 1;
+    serverKeys.set('bob-p4', { userId: 'bob-p4', publicKey: jwk, keyUpdatedAt: '2026-11-30T11:00:00Z' });
   });
   assert.equal(bobNewEnsure.status, 'created');
   assert.equal(bobUploadCount, 2);
@@ -651,7 +640,7 @@ test('Phase 4 key lifecycle: peer key rotation invalidates caches, cleared Index
   globalThis.indexedDB = prevIdb;
 });
 
-test('ensureUserKeys stores publicKey alongside privateKey and re-uploads local publicKey when server differs', async () => {
+test('ensureUserKeys syncs local publicKey when server has null publicKey and avoids overwriting existing server key', async () => {
   globalThis.indexedDB = createIndexedDBMock();
   clearE2eeMemoryCaches();
 
@@ -668,30 +657,285 @@ test('ensureUserKeys stores publicKey alongside privateKey and re-uploads local 
   };
   const fetchPublicKey = async (userId) =>
     serverKeys.get(userId) || { userId, publicKey: null, keyUpdatedAt: null };
+  const fetchKeyBackup = async () => null;
 
-  // Initial setup creates keypair and uploads public key
-  const created = await ensureUserKeys('sync-user', { uploadPublicKey, fetchPublicKey });
-  assert.equal(created.status, 'created');
+  // Save a local legacy keypair without uploading to server yet
+  const localPair = await generateKeyPair();
+  const localJwk = await exportPublicKey(localPair.publicKey);
+  await savePrivateKey('sync-user', localPair.privateKey, localJwk);
+
+  // First sync sees server publicKey is null and uploads local publicKey
+  const synced = await ensureUserKeys('sync-user', { uploadPublicKey, fetchPublicKey, fetchKeyBackup });
+  assert.equal(synced.status, 'synced');
   assert.equal(uploadCount, 1);
 
   // When server already matches local public key, no duplicate upload occurs
-  const existing = await ensureUserKeys('sync-user', { uploadPublicKey, fetchPublicKey });
+  const existing = await ensureUserKeys('sync-user', { uploadPublicKey, fetchPublicKey, fetchKeyBackup });
   assert.equal(existing.status, 'existing');
   assert.equal(uploadCount, 1);
 
-  // Simulate another browser/incognito overwriting server public key
+  // If server public key differs and no backup exists, local key is treated as missing (needs_setup) without overwriting server
   const otherPair = await generateKeyPair();
   const otherJwk = await exportPublicKey(otherPair.publicKey);
   serverKeys.set('sync-user', {
     userId: 'sync-user',
     publicKey: otherJwk,
-    keyUpdatedAt: 't-incognito',
+    keyUpdatedAt: 't-other',
   });
 
-  // Returning browser detects mismatch and re-uploads its own local public key
-  const synced = await ensureUserKeys('sync-user', { uploadPublicKey, fetchPublicKey });
-  assert.equal(synced.status, 'synced');
-  assert.equal(uploadCount, 2);
-  assert.equal(serverKeys.get('sync-user').publicKey.x, created.publicKey.x);
-  assert.equal(serverKeys.get('sync-user').publicKey.y, created.publicKey.y);
+  const mismatch = await ensureUserKeys('sync-user', { uploadPublicKey, fetchPublicKey, fetchKeyBackup });
+  assert.equal(mismatch.status, 'needs_setup');
+  assert.equal(uploadCount, 1);
+  assert.equal(serverKeys.get('sync-user').publicKey.x, otherJwk.x);
+});
+
+test('deriveKeys, wrapPrivateKey, and unwrapPrivateKey round-trip ECDH P-256 key with encKey', async () => {
+  globalThis.indexedDB = createIndexedDBMock();
+  clearE2eeMemoryCaches();
+
+  const keys1 = await deriveKeys('my-strong-password', '  Alice@Example.com ');
+  const keys2 = await deriveKeys('my-strong-password', 'alice@example.com');
+  assert.equal(keys1.authSecret, keys2.authSecret);
+  assert.equal(Buffer.from(keys1.authSecret, 'base64').length, 32);
+  assert.equal(keys1.encKey.extractable, false);
+  assert.equal(keys1.encKey.algorithm.name, 'AES-GCM');
+
+  const wrongKeys = await deriveKeys('different-password-1', 'alice@example.com');
+  assert.notEqual(keys1.authSecret, wrongKeys.authSecret);
+
+  const aliceExtractable = await generateKeyPair(true);
+  assert.equal(aliceExtractable.privateKey.extractable, true);
+
+  await assert.rejects(
+    () => savePrivateKey('alice-backup', aliceExtractable.privateKey),
+    /extractable/i
+  );
+
+  const { keySalt } = await deriveEmailSalt('alice@example.com');
+  const blob = await wrapPrivateKey(aliceExtractable.privateKey, keys1.encKey, keySalt);
+  assert.equal(typeof blob.encryptedPrivateKey, 'string');
+  assert.equal(typeof blob.keySalt, 'string');
+  assert.equal(typeof blob.keyIv, 'string');
+  assert.equal(Buffer.from(blob.keySalt, 'base64').length, 32);
+  assert.equal(Buffer.from(blob.keyIv, 'base64').length, 12);
+
+  const lockedKey = await toNonExtractablePrivateKey(aliceExtractable.privateKey);
+  assert.equal(lockedKey.extractable, false);
+  await savePrivateKey('alice-backup', lockedKey);
+
+  await assert.rejects(
+    () => unwrapPrivateKey(blob, wrongKeys.encKey),
+    /Unable to unlock/i
+  );
+
+  const restoredKey = await unwrapPrivateKey(blob, keys1.encKey);
+  assert.equal(restoredKey.type, 'private');
+  assert.equal(restoredKey.extractable, false);
+  assert.equal(restoredKey.algorithm.name, 'ECDH');
+  assert.equal(restoredKey.algorithm.namedCurve, 'P-256');
+  assert.deepEqual([...restoredKey.usages].sort(), ['deriveBits', 'deriveKey']);
+
+  const bob = await generateKeyPair();
+  const alicePubJwk = await exportPublicKey(aliceExtractable.publicKey);
+  const bobPubJwk = await exportPublicKey(bob.publicKey);
+
+  const bobAes = await deriveSharedAesKey(bob.privateKey, alicePubJwk);
+  const restoredAes = await deriveSharedAesKey(restoredKey, bobPubJwk);
+  const encrypted = await encryptText('Recovered message on second device', bobAes);
+  const decrypted = await decryptText(encrypted.ciphertext, encrypted.iv, restoredAes);
+  assert.equal(decrypted, 'Recovered message on second device');
+});
+
+test('Password-derived E2EE flows: never sends raw password, registers backup, restores silently, blocks wrong password, preserves publicKey, and re-wraps on password change', async () => {
+  globalThis.indexedDB = createIndexedDBMock();
+  clearE2eeMemoryCaches();
+
+  const rawPassword = 'CorrectHorseBattery99';
+  const newRawPassword = 'UpdatedHorseBattery100';
+  const email = 'alice@example.com';
+
+  const serverUsers = new Map();
+  const requestBodies = [];
+  let publicKeyUploadCalls = 0;
+
+  const findUserByEmail = (targetEmail) => {
+    const normalized = targetEmail.trim().toLowerCase();
+    for (const user of serverUsers.values()) {
+      if (user.email === normalized) return user;
+    }
+    return null;
+  };
+
+  const makeUploadPublicKey = (uid) => async (jwk) => {
+    publicKeyUploadCalls += 1;
+    const prev = serverUsers.get(uid) || {};
+    serverUsers.set(uid, { ...prev, userId: uid, publicKey: jwk, keyUpdatedAt: `t-${publicKeyUploadCalls}` });
+  };
+
+  const makeUploadBackup = (uid) => async (backup) => {
+    const prev = serverUsers.get(uid) || {};
+    serverUsers.set(uid, { ...prev, backup });
+  };
+
+  const fetchPublicKey = async (uid) => {
+    const rec = serverUsers.get(uid);
+    return { userId: uid, publicKey: rec?.publicKey || null, keyUpdatedAt: rec?.keyUpdatedAt || null };
+  };
+
+  // 1. Register failure leaves nothing stored locally
+  await assert.rejects(
+    () =>
+      registerWithKeys(
+        { name: 'Fail User', email: 'fail@example.com', phone: '1234567890', password: rawPassword },
+        {
+          registerUser: async (payload) => {
+            requestBodies.push(payload);
+            throw new Error('Registration failed');
+          },
+        }
+      ),
+    /Registration failed/
+  );
+  assert.equal(await hasPrivateKey('alice-fail'), false);
+
+  // 2. Register succeeds atomically using authSecret + publicKey + backup (never raw password) and stores non-extractable key
+  const regAuth = await registerWithKeys(
+    { name: 'Alice', email, phone: '9876543210', password: rawPassword },
+    {
+      registerUser: async (payload) => {
+        requestBodies.push(payload);
+        publicKeyUploadCalls += 1;
+        const rec = {
+          userId: 'alice-reg',
+          email: payload.email.trim().toLowerCase(),
+          authSecret: payload.password,
+          publicKey: payload.publicKey,
+          keyUpdatedAt: `t-${publicKeyUploadCalls}`,
+          backup: {
+            encryptedPrivateKey: payload.encryptedPrivateKey,
+            keySalt: payload.keySalt,
+            keyIv: payload.keyIv,
+          },
+        };
+        serverUsers.set('alice-reg', rec);
+        return { user: { _id: 'alice-reg', email: rec.email }, token: 'tok-alice' };
+      },
+    }
+  );
+  assert.equal(regAuth.user._id, 'alice-reg');
+
+  const savedAfterReg = await getPrivateKey('alice-reg');
+  assert.ok(savedAfterReg);
+  assert.equal(savedAfterReg.extractable, false);
+  assert.ok(serverUsers.get('alice-reg').backup?.encryptedPrivateKey);
+  assert.ok(serverUsers.get('alice-reg').backup?.keySalt);
+  assert.ok(serverUsers.get('alice-reg').backup?.keyIv);
+  const originalPublicKey = serverUsers.get('alice-reg').publicKey;
+
+  // Bob sends a message encrypted to Alice's registered public key
+  await provisionTestKeys('bob-peer', makeUploadPublicKey('bob-peer'));
+  const uploadsBeforeNewBrowser = publicKeyUploadCalls;
+  const msgToAlice = await encryptMessageForPeer('bob-peer', 'alice-reg', 'Hello from Bob', {
+    fetchPublicKey,
+  });
+  assert.equal(msgToAlice.isEncrypted, true);
+
+  // 3. Simulate logging in on a brand-new browser (empty IndexedDB)
+  globalThis.indexedDB = createIndexedDBMock();
+  assert.equal(await hasPrivateKey('alice-reg'), false);
+
+  const mockLoginUser = async (payload) => {
+    requestBodies.push(payload);
+    const user = findUserByEmail(payload.email);
+    if (!user || user.authSecret !== payload.password) {
+      throw new Error('Invalid email or password');
+    }
+    return { user: { _id: user.userId, email: user.email }, token: 'tok-new-browser' };
+  };
+
+  // 4. Wrong password fails at login and never touches IndexedDB or server publicKey
+  await assert.rejects(
+    () =>
+      loginWithKeys(email, 'WrongPassword999', {
+        loginUser: mockLoginUser,
+        uploadPublicKey: makeUploadPublicKey('alice-reg'),
+        uploadBackup: makeUploadBackup('alice-reg'),
+        fetchPublicKey,
+        fetchKeyBackup: async () => serverUsers.get('alice-reg')?.backup || null,
+      }),
+    /Invalid email or password/
+  );
+  assert.equal(await hasPrivateKey('alice-reg'), false);
+  assert.equal(publicKeyUploadCalls, uploadsBeforeNewBrowser);
+  assert.deepEqual(serverUsers.get('alice-reg').publicKey, originalPublicKey);
+
+  // 5. Correct password restores the key silently without overwriting server publicKey and decrypts message
+  await loginWithKeys(email, rawPassword, {
+    loginUser: mockLoginUser,
+    uploadPublicKey: makeUploadPublicKey('alice-reg'),
+    uploadBackup: makeUploadBackup('alice-reg'),
+    fetchPublicKey,
+    fetchKeyBackup: async () => serverUsers.get('alice-reg')?.backup || null,
+  });
+  assert.equal(publicKeyUploadCalls, uploadsBeforeNewBrowser);
+  assert.deepEqual(serverUsers.get('alice-reg').publicKey, originalPublicKey);
+
+  const restoredKey = await getPrivateKey('alice-reg');
+  assert.ok(restoredKey);
+  assert.equal(restoredKey.extractable, false);
+
+  const decryptedOld = await decryptMessageForPeer(
+    'alice-reg',
+    'bob-peer',
+    msgToAlice.ciphertext,
+    msgToAlice.iv,
+    { fetchPublicKey }
+  );
+  assert.deepEqual(decryptedOld, { text: 'Hello from Bob', decryptionFailed: false });
+
+  // 6. Change password re-wraps backup in one request (without sending raw passwords), returns rotated token, and new password restores on fresh browser
+  const changeRes = await changePasswordWithKeys(rawPassword, newRawPassword, email, {
+    fetchKeyBackup: async () => serverUsers.get('alice-reg')?.backup || null,
+    changePasswordRequest: async (payload) => {
+      requestBodies.push(payload);
+      const user = serverUsers.get('alice-reg');
+      assert.equal(user.authSecret, payload.currentPassword);
+      user.authSecret = payload.newPassword;
+      user.backup = {
+        encryptedPrivateKey: payload.encryptedPrivateKey,
+        keySalt: payload.keySalt,
+        keyIv: payload.keyIv,
+      };
+      return { success: true, token: 'rotated-jwt', user: { _id: 'alice-reg', email } };
+    },
+  });
+  assert.equal(changeRes.token, 'rotated-jwt');
+  assert.equal(changeRes.user.email, email);
+
+  // Verify raw passwords never appeared in ANY request body
+  for (const body of requestBodies) {
+    const serialized = JSON.stringify(body);
+    assert.equal(serialized.includes(rawPassword), false);
+    assert.equal(serialized.includes(newRawPassword), false);
+  }
+
+  // Fresh browser login with the NEW password restores original key and decrypts old message
+  globalThis.indexedDB = createIndexedDBMock();
+  await loginWithKeys(email, newRawPassword, {
+    loginUser: mockLoginUser,
+    uploadPublicKey: makeUploadPublicKey('alice-reg'),
+    uploadBackup: makeUploadBackup('alice-reg'),
+    fetchPublicKey,
+    fetchKeyBackup: async () => serverUsers.get('alice-reg')?.backup || null,
+  });
+  assert.deepEqual(serverUsers.get('alice-reg').publicKey, originalPublicKey);
+
+  const decryptedAfterPwChange = await decryptMessageForPeer(
+    'alice-reg',
+    'bob-peer',
+    msgToAlice.ciphertext,
+    msgToAlice.iv,
+    { fetchPublicKey }
+  );
+  assert.deepEqual(decryptedAfterPwChange, { text: 'Hello from Bob', decryptionFailed: false });
 });

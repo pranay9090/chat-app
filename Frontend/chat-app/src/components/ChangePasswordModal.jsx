@@ -1,10 +1,10 @@
 import { useState, useEffect, useRef } from 'react';
 import { X, Eye, EyeOff, Check } from 'lucide-react';
-import api from '../api/api';
+import { changePasswordWithKeys } from '../crypto/keyBackup';
 import './ChangePasswordModal.css';
 
-// Modal for updating the logged-in user's password
-function ChangePasswordModal({ isOpen, onClose }) {
+// Modal for updating the logged-in user's password and re-wrapping their key backup
+function ChangePasswordModal({ isOpen, userEmail, onClose }) {
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -44,8 +44,10 @@ function ChangePasswordModal({ isOpen, onClose }) {
     if (!currentPassword) {
       nextErrors.currentPassword = 'Current password is required';
     }
-    if (!newPassword || newPassword.length < 6) {
-      nextErrors.newPassword = 'New password must be at least 6 characters';
+    if (!newPassword || newPassword.length < 10) {
+      nextErrors.newPassword = 'New password must be at least 10 characters';
+    } else if (newPassword.length > 128) {
+      nextErrors.newPassword = 'New password must be 128 characters or less';
     } else if (newPassword === currentPassword) {
       nextErrors.newPassword = 'New password must be different';
     }
@@ -64,13 +66,15 @@ function ChangePasswordModal({ isOpen, onClose }) {
 
     try {
       setLoading(true);
-      await api.put('/auth/password', { currentPassword, newPassword });
+      await changePasswordWithKeys(currentPassword, newPassword, userEmail);
       setSuccess(true);
       closeTimerRef.current = setTimeout(() => {
         onClose?.();
       }, 1200);
     } catch (error) {
-      setServerError(error.response?.data?.message || 'Failed to update password');
+      setServerError(
+        error.response?.data?.message || error.message || 'Failed to update password'
+      );
     } finally {
       setLoading(false);
     }

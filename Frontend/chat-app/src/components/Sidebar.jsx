@@ -15,6 +15,7 @@ import {
   Moon,
   Star,
   Archive,
+  Trash2,
 } from 'lucide-react';
 import Avatar from './Avatar';
 import ConfirmModal from './ConfirmModal';
@@ -43,8 +44,8 @@ function Sidebar({
   soundOn,
   onToggleSound,
   onTogglePin,
-  onToggleMute,
   onToggleArchive,
+  onDeleteChat,
   onOpenStarred,
   onOpenMyProfile,
   socketStatus = 'connecting',
@@ -55,6 +56,7 @@ function Sidebar({
   const [activeFilter, setActiveFilter] = useState('All');
   const [dropdownOpen, setDropdownOpen] = useState(false);
   const [rowMenu, setRowMenu] = useState(null);
+  const [deleteConfirmConvo, setDeleteConfirmConvo] = useState(null);
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
   const dropdownRef = useRef(null);
   const searchInputRef = useRef(null);
@@ -126,19 +128,14 @@ function Sidebar({
   // Filter by active pill and search term, keeping pinned chats first
   const sortedConversations = useMemo(() => {
     const query = searchTerm.trim().toLowerCase();
-    const selectedId = (selectedConversation?._id || selectedConversation?.id)?.toString();
 
     const filtered = conversations.filter((convo) => {
-      const convoId = (convo._id || convo.id)?.toString();
       const isArchived = Boolean(convo.isArchived);
 
       if (activeFilter === 'Archived') {
         if (!isArchived) return false;
       } else if (activeFilter === 'Unread') {
-        if (isArchived) return false;
-        const isUnread = (convo.unreadCount || 0) > 0;
-        const isCurrent = Boolean(selectedId && convoId === selectedId);
-        if (!isUnread && !isCurrent) return false;
+        if (isArchived || (convo.unreadCount || 0) <= 0) return false;
       } else if (activeFilter === 'Groups') {
         if (isArchived || !convo.isGroup) return false;
       } else if (!query && isArchived) {
@@ -154,7 +151,7 @@ function Sidebar({
     const pinned = filtered.filter((convo) => convo.isPinned);
     const unpinned = filtered.filter((convo) => !convo.isPinned);
     return [...pinned, ...unpinned];
-  }, [conversations, myId, searchTerm, activeFilter, selectedConversation]);
+  }, [conversations, myId, searchTerm, activeFilter]);
 
   // format last message preview text
   const getPreviewText = (convo) => {
@@ -366,7 +363,7 @@ function Sidebar({
                   e.preventDefault();
                   e.stopPropagation();
                   const x = Math.min(e.clientX, window.innerWidth - 172);
-                  const y = Math.min(e.clientY, window.innerHeight - 104);
+                  const y = Math.min(e.clientY, window.innerHeight - 144);
                   setRowMenu({ convoId, mode: 'context', x, y });
                 }}
                 role="button"
@@ -477,23 +474,13 @@ function Sidebar({
                       className="sidebar-row-dropdown-item"
                       onClick={() => {
                         setRowMenu(null);
-                        onToggleMute?.(convo);
-                      }}
-                    >
-                      <BellOff size={14} strokeWidth={1.75} />
-                      <span>{convo.isMuted ? 'Unmute chat' : 'Mute chat'}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="sidebar-row-dropdown-item"
-                      onClick={() => {
-                        setRowMenu(null);
                         onToggleArchive?.(convo);
                       }}
                     >
                       <Archive size={14} strokeWidth={1.75} />
                       <span>{convo.isArchived ? 'Unarchive chat' : 'Archive chat'}</span>
                     </button>
+                      
                   </div>
                 )}
               </div>
@@ -593,6 +580,25 @@ function Sidebar({
           </div>
         )}
       </div>
+
+      {/* Delete chat confirmation modal */}
+      <ConfirmModal
+        isOpen={Boolean(deleteConfirmConvo)}
+        title="Delete chat"
+        message={
+          deleteConfirmConvo?.isGroup
+            ? 'Delete this chat from your list? Messages will be removed only from your side, and you will remain in the group.'
+            : 'Delete this chat from your list? Messages will be removed only from your side.'
+        }
+        confirmText="Delete"
+        variant="danger"
+        onConfirm={() => {
+          const targetId = deleteConfirmConvo?._id;
+          setDeleteConfirmConvo(null);
+          if (targetId) onDeleteChat?.(targetId);
+        }}
+        onCancel={() => setDeleteConfirmConvo(null)}
+      />
 
       {/* Logout confirmation modal */}
       <ConfirmModal

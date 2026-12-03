@@ -75,6 +75,29 @@ const userSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+
+    // Password-derived (PBKDF2 + HKDF + AES-GCM) encrypted private key backup fields
+    // Server never sees the raw password, derived encKey, or plaintext private key
+    encryptedPrivateKey: {
+      type: String,
+      default: null,
+    },
+
+    keySalt: {
+      type: String,
+      default: null,
+    },
+
+    keyIv: {
+      type: String,
+      default: null,
+    },
+
+    // Incremented on password change to invalidate older JWTs across devices
+    tokenVersion: {
+      type: Number,
+      default: 0,
+    },
   },
   {
     // Automatically creates and manages createdAt and updatedAt fields

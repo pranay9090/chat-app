@@ -3,6 +3,12 @@ import {
   ArrowLeft,
   Search,
   Info,
+  MoreVertical,
+  User,
+  Ban,
+  Bell,
+  BellOff,
+  Eraser,
   Trash2,
   X,
   Smile,
@@ -28,9 +34,14 @@ import {
   Star,
   Mic,
   Lock,
+  LogOut,
 } from 'lucide-react';
 import api from '../api/api';
-import { hasLocalEncryptionKey, getRecipientPublicKey } from '../crypto/e2ee';
+import {
+  hasLocalEncryptionKey,
+  getRecipientPublicKey,
+  getConversationMemberPublicKeys,
+} from '../crypto/e2ee';
 import Avatar from './Avatar';
 import ConfirmModal from './ConfirmModal';
 import AttachmentPreviewModal from './AttachmentPreviewModal';
@@ -60,6 +71,7 @@ import {
   getDateSeparatorLabel,
   isDifferentDay,
   searchDecryptedMessages,
+  getMessageDeliveryState,
 } from '../utils/chatHelpers';
 import './ChatWindow.css';
 
@@ -140,7 +152,9 @@ function ChatWindow({
   onRetryMessage,
   onDeleteTempMessage,
   onBack,
+  onClearChat,
   onDeleteChat,
+  onLeaveGroup,
   onOpenGroupInfo,
   onOpenUserProfile,
   hasMore = false,
@@ -151,7 +165,9 @@ function ChatWindow({
   socket,
   onNotify,
   blockedIds = [],
+  onBlock,
   onUnblock,
+  onToggleMute,
   typingUser,
   onForwardMessage,
   onToggleStar,
@@ -159,7 +175,12 @@ function ChatWindow({
   const [inputText, setInputText] = useState(() =>
     selectedConversation?._id ? getDraft(selectedConversation._id) : ''
   );
-  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
+  const [showClearConfirm, setShowClearConfirm] = useState(false);
+  const [showDeleteChatConfirm, setShowDeleteChatConfirm] = useState(false);
+  const [showLeaveConfirm, setShowLeaveConfirm] = useState(false);
+  const [showBlockConfirm, setShowBlockConfirm] = useState(false);
+  const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
+  const headerMenuRef = useRef(null);
   const [deleteMessageId, setDeleteMessageId] = useState(null);
   const [replyingTo, setReplyingTo] = useState(null);
   const [editingMessage, setEditingMessage] = useState(null);
@@ -494,19 +515,18 @@ function ChatWindow({
     return () => document.removeEventListener('keydown', handleKeyDown);
   }, [searchOpen]);
 
-  // Debounced search inside the current chat (searches decrypted 1-to-1 messages + server history)
+  // Debounced search inside the current chat (searches decrypted 1-to-1 and group messages + server history)
   useEffect(() => {
     if (!searchOpen || !selectedConversation?._id) return;
     const trimmed = searchQuery.trim();
     if (trimmed.length < 2) return;
 
     let active = true;
-    const isGroup = Boolean(selectedConversation.isGroup);
     const convoId = selectedConversation._id;
 
     const timer = setTimeout(async () => {
       setSearching(true);
-      const localMatches = isGroup ? [] : searchDecryptedMessages(messages, trimmed);
+      const localMatches = searchDecryptedMessages(messages, trimmed);
       const localIds = new Set(
         localMatches.map((m) => (m._id || m.id)?.toString()).filter(Boolean)
       );
@@ -518,27 +538,21 @@ function ChatWindow({
         );
         if (!active) return;
         const raw = Array.isArray(res.data) ? res.data : [];
-        serverMatches = isGroup
-          ? raw
-          : raw.filter(
-            (m) =>
-              !m.isEncrypted &&
-              typeof m.text === 'string' &&
-              m.text.length > 0 &&
-              !localIds.has((m._id || m.id)?.toString())
-          );
+        serverMatches = raw.filter(
+          (m) =>
+            !m.isEncrypted &&
+            typeof m.text === 'string' &&
+            m.text.length > 0 &&
+            !localIds.has((m._id || m.id)?.toString())
+        );
       } catch (error) {
-        if (isGroup) {
-          console.error('Failed to search messages:', error);
-        }
+        console.error('Failed to search messages:', error);
       }
 
       if (!active) return;
-      const combined = isGroup
-        ? serverMatches
-        : [...localMatches, ...serverMatches].sort(
-          (a, b) => new Date(b.createdAt) - new Date(a.createdAt)
-        );
+      const combined = [...localMatches, ...serverMatches].sort(
+        (a, b) => new Date(b.createdAt) - new Date(a.createdAt)
+      );
       setSearchResults(combined);
       setActiveSearchIndex(0);
       setSearchResultsOpen(true);
@@ -595,8 +609,7 @@ function ChatWindow({
 
     if (!selectedConversation?._id || !socket) return;
 
-    const storedUser = JSON.parse(localStorage.getItem('user') || '{}');
-    const myName = currentUser?.name || storedUser?.name || 'Someone';
+    const myName = currentUser?.name || 'Someone';
 
     // emit typing event on first keystroke
     if (!isTypingRef.current) {
@@ -833,24 +846,50 @@ function ChatWindow({
     handleVoiceRecorded(result, replyingTo);
   };
 
-  // Check whether 1-to-1 E2EE is active between the current user and peer
+  // Check whether E2EE is active for the selected 1-to-1 or group conversation
   useEffect(() => {
     const convoId = selectedConversation?._id;
     const isGroup = Boolean(selectedConversation?.isGroup);
     const myId = currentUser?._id;
-    const peer =
-      !isGroup && myId
-        ? (selectedConversation?.members || []).find(
-          (m) => (m?._id || m)?.toString() !== myId.toString()
-        )
-        : null;
-    const peerId = (peer?._id || peer)?.toString();
 
-    if (!convoId || isGroup || !myId || !peerId) {
+    if (!convoId || !myId) {
       return;
     }
 
     let active = true;
+    if (isGroup) {
+      Promise.all([
+        hasLocalEncryptionKey(myId),
+        getConversationMemberPublicKeys(convoId).catch(() => []),
+      ]).then(([hasLocal, memberKeys]) => {
+        if (!active) return;
+        const myIdStr = myId.toString();
+        const hasKeyedMember = Array.isArray(memberKeys)
+          ? memberKeys.some(
+              (entry) =>
+                Boolean(entry?.publicKey) &&
+                entry?.userId?.toString() !== myIdStr
+            )
+          : false;
+        setE2eeStatus({
+          convoId,
+          active: Boolean(hasLocal && hasKeyedMember),
+        });
+      });
+
+      return () => {
+        active = false;
+      };
+    }
+
+    const peer = (selectedConversation?.members || []).find(
+      (m) => (m?._id || m)?.toString() !== myId.toString()
+    );
+    const peerId = (peer?._id || peer)?.toString();
+    if (!peerId) {
+      return;
+    }
+
     Promise.all([
       hasLocalEncryptionKey(myId),
       getRecipientPublicKey(peerId).catch(() => null),
@@ -866,6 +905,29 @@ function ChatWindow({
       active = false;
     };
   }, [selectedConversation?._id, selectedConversation?.isGroup, selectedConversation?.members, currentUser?._id]);
+
+  // Close 1-to-1 header kebab dropdown on outside click or Escape
+  useEffect(() => {
+    if (!headerMenuOpen) return;
+
+    const handleClickOutside = (event) => {
+      if (headerMenuRef.current && !headerMenuRef.current.contains(event.target)) {
+        setHeaderMenuOpen(false);
+      }
+    };
+    const handleEscape = (event) => {
+      if (event.key === 'Escape') {
+        setHeaderMenuOpen(false);
+      }
+    };
+
+    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleEscape);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleEscape);
+    };
+  }, [headerMenuOpen]);
 
   // empty selection state
   if (!selectedConversation) {
@@ -901,7 +963,6 @@ function ChatWindow({
   );
 
   const e2eeActive = Boolean(
-    !selectedConversation.isGroup &&
     e2eeStatus.convoId === selectedConversation._id &&
     e2eeStatus.active
   );
@@ -1015,10 +1076,14 @@ function ChatWindow({
                   {formatLastSeen(lastSeenMap[otherUser?._id] || otherUser?.lastSeen)}
                 </span>
               )}
-              {!selectedConversation.isGroup && e2eeActive && (
+              {e2eeActive && (
                 <span
                   className="header-e2ee-badge"
-                  title="1-to-1 text messages are end-to-end encrypted"
+                  title={
+                    selectedConversation.isGroup
+                      ? 'Group text messages are end-to-end encrypted'
+                      : '1-to-1 text messages are end-to-end encrypted'
+                  }
                   aria-label="End-to-end encrypted"
                 >
                   <Lock size={11} strokeWidth={2} />
@@ -1049,27 +1114,159 @@ function ChatWindow({
             <Search size={17} strokeWidth={1.75} />
           </button>
 
-          {selectedConversation.isGroup ? (
+          <div className="header-menu-wrapper" ref={headerMenuRef}>
             <button
               type="button"
-              className="header-action-btn"
-              onClick={onOpenGroupInfo}
-              title="Group info"
-              aria-label="Group info"
+              className={`header-action-btn ${headerMenuOpen ? 'is-active' : ''}`}
+              onClick={() => setHeaderMenuOpen((prev) => !prev)}
+              title={selectedConversation.isGroup ? 'Group options' : 'Chat options'}
+              aria-label={selectedConversation.isGroup ? 'Group options' : 'Chat options'}
+              aria-expanded={headerMenuOpen}
+              aria-haspopup="menu"
             >
-              <Info size={17} strokeWidth={1.75} />
+              <MoreVertical size={17} strokeWidth={1.75} />
             </button>
-          ) : (
-            <button
-              type="button"
-              className="header-action-btn header-delete-btn"
-              onClick={() => setShowDeleteConfirm(true)}
-              title="Delete chat"
-              aria-label="Delete chat"
-            >
-              <Trash2 size={17} strokeWidth={1.75} />
-            </button>
-          )}
+
+            {headerMenuOpen && (
+              <div className="header-dropdown-menu" role="menu">
+                {selectedConversation.isGroup ? (
+                  <>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="header-dropdown-item"
+                      onClick={() => {
+                        setHeaderMenuOpen(false);
+                        onOpenGroupInfo?.();
+                      }}
+                    >
+                      <Info size={15} strokeWidth={1.75} />
+                      <span>Group info</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="header-dropdown-item"
+                      onClick={() => {
+                        setHeaderMenuOpen(false);
+                        onToggleMute?.(selectedConversation);
+                      }}
+                    >
+                      {selectedConversation.isMuted ? (
+                        <Bell size={15} strokeWidth={1.75} />
+                      ) : (
+                        <BellOff size={15} strokeWidth={1.75} />
+                      )}
+                      <span>{selectedConversation.isMuted ? 'Unmute chat' : 'Mute chat'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="header-dropdown-item is-destructive"
+                      onClick={() => {
+                        setHeaderMenuOpen(false);
+                        setShowDeleteChatConfirm(true);
+                      }}
+                    >
+                      <Trash2 size={15} strokeWidth={1.75} />
+                      <span>Delete chat</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="header-dropdown-item is-destructive"
+                      onClick={() => {
+                        setHeaderMenuOpen(false);
+                        setShowLeaveConfirm(true);
+                      }}
+                    >
+                      <LogOut size={15} strokeWidth={1.75} />
+                      <span>Leave group</span>
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="header-dropdown-item"
+                      onClick={() => {
+                        setHeaderMenuOpen(false);
+                        handleHeaderProfileClick();
+                      }}
+                    >
+                      <User size={15} strokeWidth={1.75} />
+                      <span>Profile info</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="header-dropdown-item"
+                      onClick={() => {
+                        setHeaderMenuOpen(false);
+                        if (!otherUser?._id) return;
+                        if (isOtherBlocked) {
+                          onUnblock?.(otherUser._id);
+                        } else {
+                          setShowBlockConfirm(true);
+                        }
+                      }}
+                    >
+                      <Ban size={15} strokeWidth={1.75} />
+                      <span>{isOtherBlocked ? 'Unblock' : 'Block'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="header-dropdown-item"
+                      onClick={() => {
+                        setHeaderMenuOpen(false);
+                        onToggleMute?.(selectedConversation);
+                      }}
+                    >
+                      {selectedConversation.isMuted ? (
+                        <Bell size={15} strokeWidth={1.75} />
+                      ) : (
+                        <BellOff size={15} strokeWidth={1.75} />
+                      )}
+                      <span>{selectedConversation.isMuted ? 'Unmute' : 'Mute'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="header-dropdown-item is-danger"
+                      onClick={() => {
+                        setHeaderMenuOpen(false);
+                        setShowClearConfirm(true);
+                      }}
+                    >
+                      <Eraser size={15} strokeWidth={1.75} />
+                      <span>Clear chat</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="header-dropdown-item is-destructive"
+                      onClick={() => {
+                        setHeaderMenuOpen(false);
+                        setShowDeleteChatConfirm(true);
+                      }}
+                    >
+                      <Trash2 size={15} strokeWidth={1.75} />
+                      <span>Delete chat</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       </header>
 
@@ -1316,12 +1513,11 @@ function ChatWindow({
                   !message.isEncrypted &&
                   now - new Date(message.createdAt).getTime() < 15 * 60 * 1000;
 
-                // check delivery and read status across members
-                const readCount = message.readBy?.length || 0;
-                const deliveredCount = message.deliveredTo?.length || 0;
-                const totalMembers = selectedConversation.members?.length || 2;
-                const isReadByAll = readCount >= totalMembers;
-                const isDeliveredToAll = deliveredCount >= totalMembers;
+                // check delivery and read status across active members
+                const { isReadByAll, isDeliveredToAll } = getMessageDeliveryState(
+                  message,
+                  selectedConversation
+                );
 
                 // Group reactions by emoji
                 const groupedReactions = {};
@@ -1590,8 +1786,13 @@ function ChatWindow({
                             <button
                               type="button"
                               className="toolbar-icon-btn"
-                              title="Forward"
+                              title={
+                                message.decryptionFailed
+                                  ? 'Cannot forward undecryptable message'
+                                  : 'Forward'
+                              }
                               aria-label="Forward"
+                              disabled={Boolean(message.decryptionFailed)}
                               onClick={() => {
                                 onForwardMessage?.(message);
                                 setOpenReactionId(null);
@@ -2125,7 +2326,7 @@ function ChatWindow({
                     rows={1}
                     maxLength={4000}
                     className="message-text-input"
-                    placeholder="ge..."
+                    placeholder="Type a message..."
                     value={inputText}
                     onChange={handleInputChange}
                     onKeyDown={handleComposerKeyDown}
@@ -2159,17 +2360,68 @@ function ChatWindow({
         </footer>
       )}
 
+      {/* Clear Chat Confirmation Modal (1-to-1 chats only) */}
+      {!selectedConversation.isGroup && (
+        <ConfirmModal
+          isOpen={showClearConfirm}
+          title="Clear chat"
+          message="Are you sure you want to clear this chat? Your messages will be removed only from your side."
+          confirmText="Clear"
+          variant="danger"
+          onCancel={() => setShowClearConfirm(false)}
+          onConfirm={() => {
+            if (selectedConversation.isGroup) return;
+            setShowClearConfirm(false);
+            onClearChat?.(selectedConversation._id);
+          }}
+        />
+      )}
+
       {/* Delete Chat Confirmation Modal */}
       <ConfirmModal
-        isOpen={showDeleteConfirm}
+        isOpen={showDeleteChatConfirm}
         title="Delete chat"
-        message="Delete this chat? It will only be removed for you."
+        message={
+          selectedConversation.isGroup
+            ? 'Delete this chat from your list? Messages will be removed only from your side, and you will remain in the group.'
+            : 'Delete this chat from your list? Messages will be removed only from your side.'
+        }
         confirmText="Delete"
         variant="danger"
-        onCancel={() => setShowDeleteConfirm(false)}
+        onCancel={() => setShowDeleteChatConfirm(false)}
         onConfirm={() => {
-          setShowDeleteConfirm(false);
+          setShowDeleteChatConfirm(false);
           onDeleteChat?.(selectedConversation._id);
+        }}
+      />
+
+      {/* Leave Group Confirmation Modal */}
+      <ConfirmModal
+        isOpen={showLeaveConfirm}
+        title="Leave group"
+        message="Leave this group? You will no longer receive messages from it."
+        confirmText="Leave"
+        variant="danger"
+        onCancel={() => setShowLeaveConfirm(false)}
+        onConfirm={() => {
+          setShowLeaveConfirm(false);
+          onLeaveGroup?.(selectedConversation._id);
+        }}
+      />
+
+      {/* Block User Confirmation Modal */}
+      <ConfirmModal
+        isOpen={showBlockConfirm}
+        title="Block user"
+        message={`Block ${otherUser?.name || 'this user'}? They won't be able to send you messages.`}
+        confirmText="Block"
+        variant="danger"
+        onCancel={() => setShowBlockConfirm(false)}
+        onConfirm={() => {
+          setShowBlockConfirm(false);
+          if (otherUser?._id) {
+            onBlock?.(otherUser._id);
+          }
         }}
       />
 
@@ -2204,7 +2456,8 @@ function ChatWindow({
             ))}
           </div>
 
-          {Boolean(contextMenu.message.text && contextMenu.message.text.trim()) && (
+          {Boolean(contextMenu.message.text && contextMenu.message.text.trim()) &&
+            !contextMenu.message.decryptionFailed && (
             <button
               type="button"
               className="context-menu-item"
@@ -2232,6 +2485,12 @@ function ChatWindow({
           <button
             type="button"
             className="context-menu-item"
+            disabled={Boolean(contextMenu.message.decryptionFailed)}
+            title={
+              contextMenu.message.decryptionFailed
+                ? 'Cannot forward undecryptable message'
+                : 'Forward'
+            }
             onClick={() => {
               onForwardMessage?.(contextMenu.message);
               setContextMenu(null);

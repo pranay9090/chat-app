@@ -10,6 +10,9 @@ import Conversation from '../models/Conversation.js';
 import Message from '../models/Message.js';
 import userRoutes from '../routes/userRoutes.js';
 import messageRoutes from '../routes/messageRoutes.js';
+import keyRoutes from '../routes/keyRoutes.js';
+import authRoutes from '../routes/authRoutes.js';
+import bcrypt from 'bcryptjs';
 import initSocket, { createAndDeliverMessage } from '../socket/socketHandler.js';
 import { validatePublicJwk } from '../utils/keyValidation.js';
 import { validateSendMessagePayload } from '../utils/messageValidation.js';
@@ -17,6 +20,7 @@ import { validateSendMessagePayload } from '../utils/messageValidation.js';
 const dispatchToApp = (app, { method = 'GET', url, headers = {}, body } = {}) =>
   new Promise((resolve, reject) => {
     const socket = new PassThrough();
+    socket.remoteAddress = '127.0.0.1';
     const req = new http.IncomingMessage(socket);
     req.method = method;
     req.url = url;
@@ -317,13 +321,13 @@ test('Encrypted messages persist without text, relay via socket, and return in m
     const convo =
       id?.toString() === convoId.toString()
         ? {
-            _id: convoId,
-            isGroup: false,
-            members: [userAId, userBId],
-            archivedBy: [],
-            mutedBy: [],
-            deletedBy: [],
-          }
+          _id: convoId,
+          isGroup: false,
+          members: [userAId, userBId],
+          archivedBy: [],
+          mutedBy: [],
+          deletedBy: [],
+        }
         : null;
     return {
       select() {
@@ -452,7 +456,7 @@ test('Encrypted messages persist without text, relay via socket, and return in m
     const handlers = {};
     let connectionHandler = null;
     const fakeIo = {
-      use() {},
+      use() { },
       on(event, fn) {
         if (event === 'connection') connectionHandler = fn;
       },
@@ -463,7 +467,7 @@ test('Encrypted messages persist without text, relay via socket, and return in m
     const fakeSocket = {
       userId: userAId.toString(),
       userName: 'Alice',
-      join() {},
+      join() { },
       on(event, fn) {
         handlers[event] = fn;
       },
@@ -527,6 +531,183 @@ test('Encrypted messages persist without text, relay via socket, and return in m
     Message.findById = originalMsgFindById;
     Message.find = originalMsgFind;
     Message.findOne = originalMsgFindOne;
+    if (prevSecret === undefined) {
+      delete process.env.JWT_SECRET;
+    } else {
+      process.env.JWT_SECRET = prevSecret;
+    }
+  }
+});
+
+test('PUT /api/keys/backup and GET /api/keys/backup store and return encrypted backup without altering publicKey', async () => {
+  const prevSecret = process.env.JWT_SECRET;
+  process.env.JWT_SECRET = 'test-e2ee-secret';
+
+  const userId = new mongoose.Types.ObjectId();
+  const initialPublicKey = await createTestPublicJwk();
+
+  const userRecord = {
+    _id: userId,
+    name: 'Alice',
+    publicKey: initialPublicKey,
+    encryptedPrivateKey: null,
+    keySalt: null,
+    keyIv: null,
+    async save() {
+      return this;
+    },
+  };
+
+  const originalFindById = User.findById;
+  User.findById = (id) => {
+    const record = id?.toString() === userId.toString() ? userRecord : null;
+    return {
+      select() {
+        return Promise.resolve(record);
+      },
+    };
+  };
+
+  const app = express();
+  app.use(express.json());
+  app.use('/api/keys', keyRoutes);
+
+  try {
+    const token = jwt.sign({ id: userId.toString() }, process.env.JWT_SECRET, { expiresIn: '1h' });
+
+    const unauthRes = await dispatchToApp(app, {
+      method: 'GET',
+      url: '/api/keys/backup',
+    });
+    assert.equal(unauthRes.status, 401);
+
+    const emptyGetRes = await dispatchToApp(app, {
+      method: 'GET',
+      url: '/api/keys/backup',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(emptyGetRes.status, 404);
+
+    const badPutRes = await dispatchToApp(app, {
+      method: 'PUT',
+      url: '/api/keys/backup',
+      headers: { Authorization: `Bearer ${token}` },
+      body: { encryptedPrivateKey: 'abc', keySalt: '' },
+    });
+    assert.equal(badPutRes.status, 400);
+
+    const putRes = await dispatchToApp(app, {
+      method: 'PUT',
+      url: '/api/keys/backup',
+      headers: { Authorization: `Bearer ${token}` },
+      body: {
+        encryptedPrivateKey: 'cipherPrivB64==',
+        keySalt: 'saltB64==',
+        keyIv: 'ivB64==',
+        publicKey: { kty: 'EC', crv: 'P-256', x: 'tamper', y: 'tamper' },
+      },
+    });
+    assert.equal(putRes.status, 200);
+    assert.deepEqual(userRecord.publicKey, initialPublicKey);
+
+    const getRes = await dispatchToApp(app, {
+      method: 'GET',
+      url: '/api/keys/backup',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(getRes.status, 200);
+    assert.deepEqual(getRes.body, {
+      encryptedPrivateKey: 'cipherPrivB64==',
+      keySalt: 'saltB64==',
+      keyIv: 'ivB64==',
+    });
+  } finally {
+    User.findById = originalFindById;
+    if (prevSecret === undefined) {
+      delete process.env.JWT_SECRET;
+    } else {
+      process.env.JWT_SECRET = prevSecret;
+    }
+  }
+});
+
+test('PUT /api/auth/password updates password and re-wrapped key backup together without altering publicKey', async () => {
+  const prevSecret = process.env.JWT_SECRET;
+  process.env.JWT_SECRET = 'test-e2ee-secret';
+
+  const userId = new mongoose.Types.ObjectId();
+  const initialPublicKey = await createTestPublicJwk();
+  const initialHash = await bcrypt.hash('oldAuthSecretBase64Value==', 10);
+
+  const userRecord = {
+    _id: userId,
+    name: 'Alice',
+    password: initialHash,
+    publicKey: initialPublicKey,
+    encryptedPrivateKey: 'oldCipher==',
+    keySalt: 'oldSalt==',
+    keyIv: 'oldIv==',
+    async save() {
+      return this;
+    },
+  };
+
+  const originalFindById = User.findById;
+  User.findById = (id) => {
+    const record = id?.toString() === userId.toString() ? userRecord : null;
+    return {
+      select() {
+        return Promise.resolve(record);
+      },
+      then(resolve, reject) {
+        return Promise.resolve(record).then(resolve, reject);
+      },
+    };
+  };
+
+  const app = express();
+  app.use(express.json());
+  app.use('/api/auth', authRoutes);
+
+  try {
+    const token = jwt.sign({ id: userId.toString() }, process.env.JWT_SECRET, { expiresIn: '1h' });
+
+    // Reject password change if user has a backup and re-wrapped backup fields are missing
+    const missingBackupRes = await dispatchToApp(app, {
+      method: 'PUT',
+      url: '/api/auth/password',
+      headers: { Authorization: `Bearer ${token}` },
+      body: {
+        currentPassword: 'oldAuthSecretBase64Value==',
+        newPassword: 'newAuthSecretBase64Value==',
+      },
+    });
+    assert.equal(missingBackupRes.status, 400);
+    assert.equal(userRecord.encryptedPrivateKey, 'oldCipher==');
+
+    // Update password and re-wrapped backup atomically without modifying publicKey
+    const updateRes = await dispatchToApp(app, {
+      method: 'PUT',
+      url: '/api/auth/password',
+      headers: { Authorization: `Bearer ${token}` },
+      body: {
+        currentPassword: 'oldAuthSecretBase64Value==',
+        newPassword: 'newAuthSecretBase64Value==',
+        encryptedPrivateKey: 'newCipher==',
+        keySalt: 'newSalt==',
+        keyIv: 'newIv==',
+      },
+    });
+    assert.equal(updateRes.status, 200);
+    assert.ok(updateRes.body.token);
+    assert.equal(userRecord.tokenVersion, 1);
+    assert.equal(await bcrypt.compare('newAuthSecretBase64Value==', userRecord.password), true);
+    assert.equal(userRecord.encryptedPrivateKey, 'newCipher==');
+    assert.equal(userRecord.keySalt, 'newSalt==');
+    assert.equal(userRecord.keyIv, 'newIv==');
+    assert.deepEqual(userRecord.publicKey, initialPublicKey);
+  } finally {
+    User.findById = originalFindById;
     if (prevSecret === undefined) {
       delete process.env.JWT_SECRET;
     } else {

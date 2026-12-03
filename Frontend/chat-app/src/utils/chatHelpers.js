@@ -299,3 +299,41 @@ export const searchDecryptedMessages = (messages, query) => {
   }
   return matches;
 };
+
+// Compute read-by-all and delivered-to-all flags using only active conversation members
+export const getMessageDeliveryState = (message, conversation, memberIdSet = null) => {
+  const totalMembers = conversation?.members?.length || 2;
+  if (!conversation?.isGroup) {
+    const readCount = message?.readBy?.length || 0;
+    const deliveredCount = message?.deliveredTo?.length || 0;
+    return {
+      isReadByAll: readCount >= totalMembers,
+      isDeliveredToAll: deliveredCount >= totalMembers,
+    };
+  }
+
+  const activeMembers =
+    memberIdSet instanceof Set
+      ? memberIdSet
+      : new Set(
+          (conversation.members || [])
+            .map((m) => (m?._id || m)?.toString())
+            .filter(Boolean)
+        );
+
+  const activeReadCount = new Set(
+    (message?.readBy || [])
+      .map((id) => (id?._id || id)?.toString())
+      .filter((id) => id && activeMembers.has(id))
+  ).size;
+  const activeDeliveredCount = new Set(
+    (message?.deliveredTo || [])
+      .map((id) => (id?._id || id)?.toString())
+      .filter((id) => id && activeMembers.has(id))
+  ).size;
+
+  return {
+    isReadByAll: activeReadCount >= totalMembers,
+    isDeliveredToAll: activeDeliveredCount >= totalMembers,
+  };
+};

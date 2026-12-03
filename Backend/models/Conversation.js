@@ -55,11 +55,19 @@ const conversationSchema = new mongoose.Schema(
       default: null,
     },
 
-    // Track per-user soft deletion timestamps for 1-to-1 chats
+    // Track per-user soft deletion timestamps for 1-to-1 and group chats
     deletedBy: [
       {
         user: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
         deletedAt: Date,
+      },
+    ],
+
+    // Track per-user clear-chat timestamps for 1-to-1 chats
+    clearedBy: [
+      {
+        user: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+        clearedAt: Date,
       },
     ],
 

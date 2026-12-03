@@ -6,14 +6,72 @@
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import User from '../models/User.js';
+import { validatePublicJwk } from '../utils/keyValidation.js';
+
+const MAX_ENCRYPTED_KEY_LENGTH = 4096;
+const MAX_KEY_SALT_LENGTH = 512;
+const MAX_KEY_IV_LENGTH = 256;
+const MIN_PASSWORD_LENGTH = 10;
+const MAX_PASSWORD_LENGTH = 128;
+
+const isNonEmptyString = (val) => typeof val === 'string' && val.trim().length > 0;
+const isValidPasswordLength = (val) =>
+  typeof val === 'string' && val.length >= MIN_PASSWORD_LENGTH && val.length <= MAX_PASSWORD_LENGTH;
+
+// Validate optional key backup triplet (all three required together when any is supplied)
+const parseKeyBackupInput = ({ encryptedPrivateKey, keySalt, keyIv } = {}) => {
+  const hasAny =
+    encryptedPrivateKey !== undefined || keySalt !== undefined || keyIv !== undefined;
+  if (!hasAny) {
+    return { provided: false, valid: true, data: null };
+  }
+
+  if (
+    !isNonEmptyString(encryptedPrivateKey) ||
+    !isNonEmptyString(keySalt) ||
+    !isNonEmptyString(keyIv)
+  ) {
+    return {
+      provided: true,
+      valid: false,
+      message: 'encryptedPrivateKey, keySalt, and keyIv are required together',
+    };
+  }
+
+  const cleanCipher = encryptedPrivateKey.trim();
+  const cleanSalt = keySalt.trim();
+  const cleanIv = keyIv.trim();
+
+  if (
+    cleanCipher.length > MAX_ENCRYPTED_KEY_LENGTH ||
+    cleanSalt.length > MAX_KEY_SALT_LENGTH ||
+    cleanIv.length > MAX_KEY_IV_LENGTH
+  ) {
+    return {
+      provided: true,
+      valid: false,
+      message: 'Key backup fields exceed maximum allowed length',
+    };
+  }
+
+  return {
+    provided: true,
+    valid: true,
+    data: {
+      encryptedPrivateKey: cleanCipher,
+      keySalt: cleanSalt,
+      keyIv: cleanIv,
+    },
+  };
+};
 
 // --- Helper Function ---
-// Generates a JSON Web Token (JWT) valid for 7 days
-const generateToken = (userId) => {
+// Generates a JSON Web Token (JWT) valid for 7 days bound to user's tokenVersion
+const generateToken = (userId, tokenVersion = 0) => {
   if (!process.env.JWT_SECRET) {
     throw new Error('JWT_SECRET is missing from your .env file');
   }
-  return jwt.sign({ id: userId }, process.env.JWT_SECRET, {
+  return jwt.sign({ id: userId, tv: tokenVersion ?? 0 }, process.env.JWT_SECRET, {
     expiresIn: '7d',
   });
 };
@@ -21,8 +79,18 @@ const generateToken = (userId) => {
 // --- Register Controller ---
 // Route: POST /api/auth/register
 export const register = async (req, res) => {
+  let createdUserId = null;
   try {
-    const { name, email, phone, password } = req.body || {};
+    const {
+      name,
+      email,
+      phone,
+      password,
+      publicKey,
+      encryptedPrivateKey,
+      keySalt,
+      keyIv,
+    } = req.body || {};
 
     // 1. Validate required field types and format
     if (
@@ -58,10 +126,25 @@ export const register = async (req, res) => {
       });
     }
 
-    if (password.length < 6 || password.length > 128) {
+    if (!isValidPasswordLength(password)) {
       return res.status(400).json({
-        message: 'Password must be between 6 and 128 characters',
+        message: `Password must be between ${MIN_PASSWORD_LENGTH} and ${MAX_PASSWORD_LENGTH} characters`,
       });
+    }
+
+    // Validate optional atomic E2EE public key and backup fields before creating user
+    let sanitizedPublicKey = null;
+    if (publicKey !== undefined && publicKey !== null) {
+      const keyCheck = validatePublicJwk(publicKey);
+      if (!keyCheck.valid) {
+        return res.status(400).json({ message: keyCheck.message });
+      }
+      sanitizedPublicKey = keyCheck.sanitized;
+    }
+
+    const backupCheck = parseKeyBackupInput({ encryptedPrivateKey, keySalt, keyIv });
+    if (!backupCheck.valid) {
+      return res.status(400).json({ message: backupCheck.message });
     }
 
     // 2. Check if email is already registered
@@ -84,16 +167,21 @@ export const register = async (req, res) => {
     const salt = await bcrypt.genSalt(10);
     const hashedPassword = await bcrypt.hash(password, salt);
 
-    // 5. Create and save the new user
+    // 5. Create and save the new user atomically with optional E2EE public key & backup
     const newUser = await User.create({
       name: trimmedName,
       email: formattedEmail,
       phone: formattedPhone,
       password: hashedPassword,
+      ...(sanitizedPublicKey
+        ? { publicKey: sanitizedPublicKey, keyUpdatedAt: new Date() }
+        : {}),
+      ...(backupCheck.data ? backupCheck.data : {}),
     });
+    createdUserId = newUser._id;
 
     // 6. Generate authentication token
-    const token = generateToken(newUser._id);
+    const token = generateToken(newUser._id, newUser.tokenVersion ?? 0);
 
     // 7. Return user data (WITHOUT password) and the token
     return res.status(201).json({
@@ -110,6 +198,9 @@ export const register = async (req, res) => {
       token: token,
     });
   } catch (error) {
+    if (createdUserId) {
+      await User.findByIdAndDelete(createdUserId).catch(() => {});
+    }
     console.error('Registration error:', error.message);
     return res.status(500).json({
       message: 'Server error occurred during registration',
@@ -121,7 +212,7 @@ export const register = async (req, res) => {
 // Route: POST /api/auth/login
 export const login = async (req, res) => {
   try {
-    const { email, password } = req.body || {};
+    const { email, password, legacyPassword } = req.body || {};
 
     // 1. Check if email and password are valid strings
     if (typeof email !== 'string' || typeof password !== 'string' || !email.trim() || !password) {
@@ -141,7 +232,25 @@ export const login = async (req, res) => {
     }
 
     // 3. Compare submitted password with hashed password in database
-    const isPasswordMatch = await bcrypt.compare(password, user.password);
+    let isPasswordMatch = await bcrypt.compare(password, user.password);
+
+    // Fallback for pre-keyBackup legacy accounts whose password was bcrypt(rawPassword)
+    if (
+      !isPasswordMatch &&
+      !user.encryptedPrivateKey &&
+      typeof legacyPassword === 'string' &&
+      legacyPassword.length > 0 &&
+      isValidPasswordLength(password)
+    ) {
+      const legacyMatch = await bcrypt.compare(legacyPassword, user.password);
+      if (legacyMatch) {
+        const salt = await bcrypt.genSalt(10);
+        user.password = await bcrypt.hash(password, salt);
+        await user.save();
+        isPasswordMatch = true;
+      }
+    }
+
     if (!isPasswordMatch) {
       return res.status(401).json({
         message: 'Invalid email or password',
@@ -149,7 +258,7 @@ export const login = async (req, res) => {
     }
 
     // 4. Generate authentication token
-    const token = generateToken(user._id);
+    const token = generateToken(user._id, user.tokenVersion ?? 0);
 
     // 5. Return user data (WITHOUT password) and the token
     return res.status(200).json({
@@ -189,10 +298,16 @@ export const getMe = async (req, res) => {
   }
 };
 
-// Change password for logged-in user
+// Change password (and optionally re-wrapped key backup) atomically for logged-in user
 export const changePassword = async (req, res) => {
   try {
-    const { currentPassword, newPassword } = req.body || {};
+    const {
+      currentPassword,
+      newPassword,
+      encryptedPrivateKey,
+      keySalt,
+      keyIv,
+    } = req.body || {};
 
     if (
       typeof currentPassword !== 'string' ||
@@ -205,15 +320,27 @@ export const changePassword = async (req, res) => {
       });
     }
 
-    if (newPassword.length < 6) {
+    if (!isValidPasswordLength(newPassword)) {
       return res.status(400).json({
-        message: 'New password must be at least 6 characters',
+        message: `New password must be between ${MIN_PASSWORD_LENGTH} and ${MAX_PASSWORD_LENGTH} characters`,
       });
+    }
+
+    const backupCheck = parseKeyBackupInput({ encryptedPrivateKey, keySalt, keyIv });
+    if (!backupCheck.valid) {
+      return res.status(400).json({ message: backupCheck.message });
     }
 
     const user = await User.findById(req.user._id);
     if (!user) {
       return res.status(404).json({ message: 'User not found' });
+    }
+
+    const userHasBackup = Boolean(user.encryptedPrivateKey && user.keySalt && user.keyIv);
+    if (userHasBackup && !backupCheck.provided) {
+      return res.status(400).json({
+        message: 'Re-encrypted key backup is required when changing password',
+      });
     }
 
     const isMatch = await bcrypt.compare(currentPassword, user.password);
@@ -227,9 +354,31 @@ export const changePassword = async (req, res) => {
 
     const salt = await bcrypt.genSalt(10);
     user.password = await bcrypt.hash(newPassword, salt);
+    user.tokenVersion = (user.tokenVersion ?? 0) + 1;
+
+    if (backupCheck.data) {
+      user.encryptedPrivateKey = backupCheck.data.encryptedPrivateKey;
+      user.keySalt = backupCheck.data.keySalt;
+      user.keyIv = backupCheck.data.keyIv;
+    }
+
     await user.save();
 
-    return res.status(200).json({ success: true });
+    const token = generateToken(user._id, user.tokenVersion);
+
+    return res.status(200).json({
+      success: true,
+      token,
+      user: {
+        _id: user._id,
+        name: user.name,
+        email: user.email,
+        phone: user.phone,
+        avatar: user.avatar,
+        about: user.about,
+        createdAt: user.createdAt,
+      },
+    });
   } catch (error) {
     console.error('Change password error:', error.message);
     return res.status(500).json({

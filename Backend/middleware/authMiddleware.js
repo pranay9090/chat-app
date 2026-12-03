@@ -38,6 +38,13 @@ export const protect = async (req, res, next) => {
       });
     }
 
+    // Reject tokens issued before the latest password change
+    if ((decoded.tv ?? 0) !== (user.tokenVersion ?? 0)) {
+      return res.status(401).json({
+        message: 'Not authorized, token revoked',
+      });
+    }
+
     // Attach user to request object so downstream routes can access it
     req.user = user;
     next();

@@ -3,6 +3,7 @@ import mongoose from 'mongoose';
 import Message from '../models/Message.js';
 import Conversation from '../models/Conversation.js';
 import { escapeRegex } from '../utils/regexHelpers.js';
+import { getUserMessageCutoff } from '../utils/conversationVisibility.js';
 
 // Add isStarred for the current user and strip starredBy before sending to client
 const formatMessagesForUser = (messages, userId) => {
@@ -27,7 +28,7 @@ export const getMessages = async (req, res) => {
 
     // check conversation exists and user is a member
     const conversation = await Conversation.findById(conversationId)
-      .select('members deletedBy')
+      .select('members deletedBy clearedBy')
       .lean();
     if (!conversation) {
       return res.status(404).json({ message: 'Conversation not found' });
@@ -41,14 +42,12 @@ export const getMessages = async (req, res) => {
       return res.status(403).json({ message: 'Access denied: You are not a member' });
     }
 
-    // filter by deletedAt and optional before cursor for pagination
+    // filter by per-user cutoff (clearedAt/deletedAt) and optional before cursor for pagination
     const query = { conversationId };
     const createdAtFilter = {};
-    const myDelete = conversation.deletedBy?.find(
-      (d) => d.user.toString() === currentUserId.toString()
-    );
-    if (myDelete) {
-      createdAtFilter.$gt = myDelete.deletedAt;
+    const cutoff = getUserMessageCutoff(conversation, currentUserId);
+    if (cutoff) {
+      createdAtFilter.$gt = cutoff;
     }
     if (req.query.before) {
       const beforeDate = new Date(req.query.before);
@@ -65,7 +64,7 @@ export const getMessages = async (req, res) => {
       .populate('sender', 'name')
       .populate({
         path: 'replyTo',
-        select: 'text sender isDeleted attachment ciphertext iv isEncrypted',
+        select: 'text sender isDeleted attachment ciphertext iv isEncrypted wrappedKeys',
         populate: { path: 'sender', select: 'name' },
       })
       .sort({ createdAt: -1 })
@@ -92,7 +91,7 @@ export const searchMessages = async (req, res) => {
     }
 
     const conversation = await Conversation.findById(conversationId)
-      .select('members deletedBy')
+      .select('members deletedBy clearedBy')
       .lean();
     if (!conversation) {
       return res.status(404).json({ message: 'Conversation not found' });
@@ -117,11 +116,9 @@ export const searchMessages = async (req, res) => {
       text: { $regex: escapeRegex(q), $options: 'i' },
     };
 
-    const myDelete = conversation.deletedBy?.find(
-      (d) => d.user.toString() === currentUserId.toString()
-    );
-    if (myDelete) {
-      query.createdAt = { $gt: myDelete.deletedAt };
+    const cutoff = getUserMessageCutoff(conversation, currentUserId);
+    if (cutoff) {
+      query.createdAt = { $gt: cutoff };
     }
 
     const results = await Message.find(query)
@@ -148,7 +145,7 @@ export const getMedia = async (req, res) => {
     }
 
     const conversation = await Conversation.findById(conversationId)
-      .select('members deletedBy')
+      .select('members deletedBy clearedBy')
       .lean();
     if (!conversation) {
       return res.status(404).json({ message: 'Conversation not found' });
@@ -173,11 +170,9 @@ export const getMedia = async (req, res) => {
     };
 
     const createdAtFilter = {};
-    const myDelete = conversation.deletedBy?.find(
-      (d) => d.user.toString() === currentUserId.toString()
-    );
-    if (myDelete) {
-      createdAtFilter.$gt = myDelete.deletedAt;
+    const cutoff = getUserMessageCutoff(conversation, currentUserId);
+    if (cutoff) {
+      createdAtFilter.$gt = cutoff;
     }
     if (before) {
       const beforeDate = new Date(before);
@@ -207,20 +202,18 @@ export const getStarredMessages = async (req, res) => {
   try {
     const currentUserId = req.user._id;
     const myConversations = await Conversation.find({ members: currentUserId })
-      .select('_id deletedBy')
+      .select('_id deletedBy clearedBy')
       .lean();
 
     if (myConversations.length === 0) {
       return res.status(200).json([]);
     }
 
-    const deletedAtByConvo = new Map();
+    const cutoffByConvo = new Map();
     const myConvoIds = myConversations.map((c) => {
-      const myDelete = c.deletedBy?.find(
-        (d) => d.user.toString() === currentUserId.toString()
-      );
-      if (myDelete) {
-        deletedAtByConvo.set(c._id.toString(), new Date(myDelete.deletedAt));
+      const cutoff = getUserMessageCutoff(c, currentUserId);
+      if (cutoff) {
+        cutoffByConvo.set(c._id.toString(), cutoff);
       }
       return c._id;
     });
@@ -241,12 +234,12 @@ export const getStarredMessages = async (req, res) => {
       })
       .lean();
 
-    // Skip messages older than or equal to my deletedAt timestamp for that chat
+    // Skip messages older than or equal to my cutoff timestamp for that chat
     const visible = starred.filter((msg) => {
       const convoId = (msg.conversationId?._id || msg.conversationId)?.toString();
-      const deletedAt = deletedAtByConvo.get(convoId);
-      if (!deletedAt) return true;
-      return new Date(msg.createdAt) > deletedAt;
+      const cutoff = cutoffByConvo.get(convoId);
+      if (!cutoff) return true;
+      return new Date(msg.createdAt) > cutoff;
     });
 
     return res.status(200).json(formatMessagesForUser(visible, currentUserId));

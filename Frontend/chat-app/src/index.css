@@ -3,13 +3,17 @@
 :root {
   /* Neutral Obsidian / Zinc Surfaces */
   --bg: #09090B;
-  --surface: #111114;
+  --surface: #101014;
+  --surface-sub: #121218;
+  --surface-chrome: #14151C;
   --surface-2: #18181B;
   --surface-3: #202024;
   --surface-hover: #27272A;
 
   /* Borders & Hairlines */
   --border: #242427;
+  --border-chrome: #282A36;
+  --border-composer: #323444;
   --border-strong: #3F3F46;
   --border-focus: #5E6AD2;
 
@@ -57,6 +61,11 @@
   --overlay-heavy: rgba(0, 0, 0, 0.88);
   --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 16px 40px rgba(0, 0, 0, 0.50);
   --shadow-floating: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 10px 28px rgba(0, 0, 0, 0.45);
+  --shadow-sidebar: 1px 0 0 rgba(255, 255, 255, 0.02), 8px 0 24px rgba(0, 0, 0, 0.35);
+  --shadow-subbar: 0 4px 12px rgba(0, 0, 0, 0.18);
+  --shadow-header: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 4px 18px rgba(0, 0, 0, 0.36);
+  --shadow-footer: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 -4px 16px rgba(0, 0, 0, 0.24);
+  --shadow-composer: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 12px 32px rgba(0, 0, 0, 0.55);
 
   /* Radii */
   --radius-sm: 6px;
@@ -74,8 +83,8 @@
 
   /* Canvas & Glass Surfaces */
   --canvas-dot: rgba(255, 255, 255, 0.035);
-  --glass-surface: rgba(17, 17, 20, 0.85);
-  --glass-composer: rgba(24, 24, 27, 0.88);
+  --glass-surface: rgba(20, 21, 28, 0.88);
+  --glass-composer: rgba(24, 25, 34, 0.92);
   --system-pill-bg: rgba(24, 24, 27, 0.72);
   --search-highlight-bg: rgba(94, 106, 210, 0.35);
   --skeleton-base: #18181B;
@@ -86,11 +95,15 @@
 :root[data-theme='light'] {
   --bg: #F4F4F5;
   --surface: #FFFFFF;
+  --surface-sub: #F7F7FA;
+  --surface-chrome: #FAFAFC;
   --surface-2: #F4F4F5;
   --surface-3: #E4E4E7;
   --surface-hover: #E4E4E7;
 
   --border: #E4E4E7;
+  --border-chrome: #E2E4EB;
+  --border-composer: #D4D4D8;
   --border-strong: #D4D4D8;
   --border-focus: #5E6AD2;
 
@@ -123,6 +136,11 @@
   --overlay-heavy: rgba(9, 9, 11, 0.78);
   --shadow-card: 0 12px 32px rgba(9, 9, 11, 0.10), 0 1px 3px rgba(9, 9, 11, 0.06);
   --shadow-floating: 0 8px 24px rgba(9, 9, 11, 0.10), 0 1px 2px rgba(9, 9, 11, 0.06);
+  --shadow-sidebar: 4px 0 16px rgba(9, 9, 11, 0.04);
+  --shadow-subbar: 0 2px 6px rgba(9, 9, 11, 0.03);
+  --shadow-header: 0 2px 10px rgba(9, 9, 11, 0.05);
+  --shadow-footer: 0 -2px 10px rgba(9, 9, 11, 0.04);
+  --shadow-composer: 0 12px 32px rgba(9, 9, 11, 0.10), 0 1px 3px rgba(9, 9, 11, 0.06);
 
   --canvas-dot: rgba(9, 9, 11, 0.06);
   --glass-surface: rgba(255, 255, 255, 0.88);

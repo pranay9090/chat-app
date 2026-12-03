@@ -267,3 +267,55 @@ export const getUserPublicKey = async (req, res) => {
     return res.status(500).json({ message: 'Server error while fetching public key' });
   }
 };
+
+// Save the authenticated user's password-derived (PBKDF2 + HKDF + AES-GCM) encrypted private key backup
+export const saveKeyBackup = async (req, res) => {
+  try {
+    const { encryptedPrivateKey, keySalt, keyIv } = req.body || {};
+
+    if (
+      typeof encryptedPrivateKey !== 'string' ||
+      !encryptedPrivateKey.trim() ||
+      typeof keySalt !== 'string' ||
+      !keySalt.trim() ||
+      typeof keyIv !== 'string' ||
+      !keyIv.trim()
+    ) {
+      return res.status(400).json({
+        message: 'encryptedPrivateKey, keySalt, and keyIv are required',
+      });
+    }
+
+    req.user.encryptedPrivateKey = encryptedPrivateKey.trim();
+    req.user.keySalt = keySalt.trim();
+    req.user.keyIv = keyIv.trim();
+    await req.user.save();
+
+    return res.status(200).json({
+      message: 'Key backup saved successfully',
+    });
+  } catch (error) {
+    console.error('Error saving key backup:', error.message);
+    return res.status(500).json({ message: 'Server error while saving key backup' });
+  }
+};
+
+// Fetch the authenticated user's password-derived encrypted private key backup
+export const getKeyBackup = async (req, res) => {
+  try {
+    const { encryptedPrivateKey, keySalt, keyIv } = req.user;
+
+    if (!encryptedPrivateKey || !keySalt || !keyIv) {
+      return res.status(404).json({ message: 'Key backup not found' });
+    }
+
+    return res.status(200).json({
+      encryptedPrivateKey,
+      keySalt,
+      keyIv,
+    });
+  } catch (error) {
+    console.error('Error fetching key backup:', error.message);
+    return res.status(500).json({ message: 'Server error while fetching key backup' });
+  }
+};

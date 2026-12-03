@@ -1,9 +1,14 @@
-// Allowed image and document mimetypes (matching backend uploadMiddleware)
+// Allowed image, audio, and document mimetypes (matching backend uploadMiddleware)
 export const ALLOWED_TYPES = [
   'image/jpeg',
   'image/png',
   'image/webp',
   'image/gif',
+  'audio/webm',
+  'audio/ogg',
+  'audio/mp4',
+  'audio/mpeg',
+  'audio/wav',
   'application/pdf',
   'application/msword',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
@@ -22,7 +27,8 @@ export const MAX_SIZE = 10 * 1024 * 1024;
 // Validate selected file type and 10 MB size limit
 export const validateFile = (file) => {
   if (!file) return 'No file selected';
-  if (!ALLOWED_TYPES.includes(file.type)) {
+  const baseType = (file.type || '').split(';')[0].trim().toLowerCase();
+  if (!ALLOWED_TYPES.includes(baseType)) {
     return 'File type not supported';
   }
   if (file.size > MAX_SIZE) {

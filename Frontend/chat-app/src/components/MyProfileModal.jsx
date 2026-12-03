@@ -483,6 +483,7 @@ function MyProfileModal({
       {changePasswordOpen && (
         <ChangePasswordModal
           isOpen={changePasswordOpen}
+          userEmail={user.email}
           onClose={() => setChangePasswordOpen(false)}
         />
       )}

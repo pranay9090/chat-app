@@ -18,6 +18,7 @@ import userRoutes from './routes/userRoutes.js';
 import conversationRoutes from './routes/conversationRoutes.js';
 import messageRoutes from './routes/messageRoutes.js';
 import uploadRoutes from './routes/uploadRoutes.js';
+import keyRoutes from './routes/keyRoutes.js';
 import initSocket from './socket/socketHandler.js';
 
 // Connect to MongoDB database
@@ -81,6 +82,7 @@ app.use('/api/users', userRoutes);
 app.use('/api/conversations', conversationRoutes);
 app.use('/api/messages', messageRoutes);
 app.use('/api/upload', uploadRoutes);
+app.use('/api/keys', keyRoutes);
 
 // Return JSON 404 for unknown API endpoints instead of SPA HTML
 app.use('/api', (req, res) => {
