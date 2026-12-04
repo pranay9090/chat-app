@@ -935,7 +935,7 @@ function ChatWindow({
       <main className="chatwindow-container chatwindow-empty">
         <div className="empty-chat-hero">
           <div className="empty-hero-badge">
-            <img src="/logo.webp" alt="Chat App Logo" className="empty-hero-logo" />
+            <img src="/logo.png" alt="Chat App Logo" className="empty-hero-logo" />
           </div>
           <h2 className="empty-hero-title">Select a chat to start messaging</h2>
           <p className="empty-hero-subtitle">

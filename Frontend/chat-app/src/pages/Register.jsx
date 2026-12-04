@@ -130,7 +130,7 @@ function Register() {
         {/* Header section: Logo, App title, and welcome text */}
         <div className="register-header">
           <div className="auth-logo-wrap">
-            <img src="/logo.webp" alt="Chat App Logo" className="register-logo" />
+            <img src="/logo.png" alt="Chat App Logo" className="register-logo" />
           </div>
           <h2 className="register-app-title">Chat App</h2>
           <h1 className="register-heading">Create your account</h1>

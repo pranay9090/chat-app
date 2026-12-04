@@ -103,7 +103,7 @@ self.addEventListener('push', (event) => {
 
       await self.registration.showNotification(title, {
         body,
-        icon: '/logo.webp',
+        icon: '/logo.png',
         tag,
         renotify: true,
         data: { conversationId },

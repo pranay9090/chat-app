@@ -103,7 +103,7 @@ function Login() {
         {/* Header section: Logo, App title, and welcome text */}
         <div className="login-header">
           <div className="auth-logo-wrap">
-            <img src="/logo.webp" alt="Chat App Logo" className="login-logo" />
+            <img src="/logo.png" alt="Chat App Logo" className="login-logo" />
           </div>
           <h2 className="login-app-title">Chat App</h2>
           <h1 className="login-heading">Login to your account</h1>

@@ -183,7 +183,7 @@ function Sidebar({
       <div className="sidebar-top-bar">
         <div className="sidebar-brand">
           <div className="sidebar-logo-wrap">
-            <img src="/logo.webp" alt="Chat App" className="sidebar-logo" size='120px' />
+            <img src="/logo.png" alt="Chat App" className="sidebar-logo" size='120px' />
           </div>
           <h1 className="sidebar-title">
             Ech<span className="sidebar-title-accent">ō</span> Chat

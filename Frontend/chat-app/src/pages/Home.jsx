@@ -1848,7 +1848,7 @@ function Home() {
         {keyState.status === 'checking' && (
           <div className="home-key-checking" role="status" aria-live="polite">
             <div className="home-key-badge">
-              <img src="/logo.webp" alt="Echō Chat" className="home-key-logo" />
+              <img src="/logo.png" alt="Echō Chat" className="home-key-logo" />
             </div>
             <div className="home-key-checking-copy">
               <h2 className="home-key-checking-title">Securing your session</h2>
