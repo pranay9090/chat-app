@@ -60,38 +60,61 @@ function Home() {
   const [unlockPassword, setUnlockPassword] = useState('');
   const [unlockError, setUnlockError] = useState('');
   const [unlocking, setUnlocking] = useState(false);
+  const isMountedRef = useRef(true);
+  const verifyTimerRef = useRef(null);
+  const verifyRunIdRef = useRef(0);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (verifyTimerRef.current) {
+        clearTimeout(verifyTimerRef.current);
+        verifyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const verifyUserKeys = useCallback(async () => {
     const userId = currentUserRef.current?._id;
     if (!userId) return;
 
+    const runId = ++verifyRunIdRef.current;
+    if (verifyTimerRef.current) {
+      clearTimeout(verifyTimerRef.current);
+      verifyTimerRef.current = null;
+    }
+
+    const startedAt = Date.now();
     setKeyState((prev) => ({ ...prev, status: 'checking', error: '' }));
+
+    let nextState;
     try {
       const result = await ensureUserKeys(userId);
       if (result.status === 'needs_backup') {
-        setKeyState({
+        nextState = {
           status: 'needs_backup',
           backup: result.backup,
           serverPublicKey: result.serverPublicKey,
           error: '',
-        });
+        };
       } else if (result.status === 'needs_setup') {
-        setKeyState({
+        nextState = {
           status: 'needs_setup',
           backup: null,
           serverPublicKey: null,
           error: '',
-        });
+        };
       } else {
-        setKeyState({
+        nextState = {
           status: 'ready',
           backup: null,
           serverPublicKey: null,
           error: '',
-        });
+        };
       }
     } catch (keyError) {
-      setKeyState({
+      nextState = {
         status: 'error',
         backup: null,
         serverPublicKey: null,
@@ -99,7 +122,22 @@ function Home() {
           keyError?.response?.data?.message ||
           keyError?.message ||
           'Failed to verify encryption keys.',
-      });
+      };
+    }
+
+    if (!isMountedRef.current || verifyRunIdRef.current !== runId) return;
+
+    const elapsed = Date.now() - startedAt;
+    const remaining = Math.max(0, 900 - elapsed);
+
+    if (remaining > 0) {
+      verifyTimerRef.current = setTimeout(() => {
+        verifyTimerRef.current = null;
+        if (!isMountedRef.current || verifyRunIdRef.current !== runId) return;
+        setKeyState(nextState);
+      }, remaining);
+    } else {
+      setKeyState(nextState);
     }
   }, []);
 
@@ -1656,18 +1694,27 @@ function Home() {
     return (
       <div className="home-key-gate">
         {keyState.status === 'checking' && (
-          <div className="home-key-gate-card">
-            <span className="server-status-spinner" aria-hidden="true" />
-            <p className="home-key-gate-text">Verifying your encryption keys...</p>
-            <div className="home-key-gate-actions">
-              <button
-                type="button"
-                className="modal-btn-secondary"
-                onClick={handleLogout}
-              >
-                Log out
-              </button>
+          <div className="home-key-checking" role="status" aria-live="polite">
+            <div className="home-key-badge">
+              <img src="/logo.webp" alt="Echō Chat" className="home-key-logo" />
             </div>
+            <div className="home-key-checking-copy">
+              <h2 className="home-key-checking-title">Securing your session</h2>
+              <p className="home-key-checking-text">
+                Verifying your encryption keys to keep your conversations private.
+              </p>
+            </div>
+            <progress
+              className="home-key-spinner"
+              aria-label="Verifying your encryption keys"
+            />
+            <button
+              type="button"
+              className="home-key-logout-link"
+              onClick={handleLogout}
+            >
+              Log out
+            </button>
           </div>
         )}
 
