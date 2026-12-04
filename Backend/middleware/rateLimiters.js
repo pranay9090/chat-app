@@ -73,3 +73,12 @@ export const createGroupLimiter = rateLimit({
   legacyHeaders: false,
   message: { message: 'Too many groups created. Please try again later.' },
 });
+
+// Limit push subscription requests per IP
+export const pushLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { message: 'Too many push notification requests. Please try again later.' },
+});

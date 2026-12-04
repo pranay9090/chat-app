@@ -1,0 +1,16 @@
+{
+  "name": "Echō Chat",
+  "short_name": "Echō Chat",
+  "start_url": "/home",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#080D38",
+  "theme_color": "#080D38",
+  "icons": [
+    {
+      "src": "/logo.webp",
+      "sizes": "757x749",
+      "type": "image/webp"
+    }
+  ]
+}

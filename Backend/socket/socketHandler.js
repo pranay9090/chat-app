@@ -6,6 +6,7 @@ import User from '../models/User.js';
 import { getRelatedUserIds, emitScopedOnlineUsers } from '../utils/presenceHelpers.js';
 import { getCloudinary } from '../config/cloudinary.js';
 import { validateSendMessagePayload } from '../utils/messageValidation.js';
+import { sendMessagePushNotifications } from '../utils/pushService.js';
 
 // userId -> number of open tabs
 const onlineUsers = {};
@@ -149,6 +150,14 @@ export const createAndDeliverMessage = async (io, userId, conversation, data) =>
           });
         }
       });
+  }
+
+  if (!data?.isSystem && !populatedMessage?.isSystem) {
+    void sendMessagePushNotifications({
+      senderId: userId,
+      conversation,
+      senderName: populatedMessage?.sender?.name,
+    }).catch(() => {});
   }
 
   return populatedMessage;
@@ -334,7 +343,7 @@ const initSocket = (io) => {
         }
 
         const conversation = await Conversation.findById(conversationId)
-          .select('members isGroup archivedBy mutedBy')
+          .select('members isGroup name archivedBy mutedBy')
           .lean();
         if (!conversation) {
           if (typeof callback === 'function') {
@@ -488,7 +497,7 @@ const initSocket = (io) => {
           const targetId = entry.conversationId;
           try {
             const targetConvo = await Conversation.findById(targetId)
-              .select('members isGroup archivedBy mutedBy')
+              .select('members isGroup name archivedBy mutedBy')
               .lean();
             if (!targetConvo || !targetConvo.members.some((id) => id.toString() === userId)) {
               results.push({ conversationId: targetId, success: false, message: 'Not a member of this chat' });

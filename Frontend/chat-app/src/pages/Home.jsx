@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useLocation } from 'react-router-dom';
 import api from '../api/api';
 import { connectSocket, disconnectSocket } from '../socket';
 import Sidebar from '../components/Sidebar';
@@ -18,6 +18,13 @@ import { clearDrafts, setDraft } from '../utils/draftStore';
 import { readStoredUser, hydrateSessionUser } from '../utils/authHelpers';
 import { getStoredTheme, applyTheme } from '../utils/themeHelpers';
 import { getAttachmentPreview } from '../utils/fileHelpers';
+import {
+  getPushPreference,
+  registerPushSubscription,
+  unsubscribePush,
+  isValidChatId,
+  PENDING_CHAT_STORAGE_KEY,
+} from '../utils/pushNotifications';
 import {
   ensureUserKeys,
   encryptTextForConversation,
@@ -43,6 +50,7 @@ const decryptMessagesList = async (list, conversation, myUserId) => {
 // Home page component
 function Home() {
   const navigate = useNavigate();
+  const location = useLocation();
 
   // keep logged-in user profile in state so profile edits re-render UI
   const [currentUser, setCurrentUser] = useState(() => readStoredUser());
@@ -312,6 +320,138 @@ function Home() {
       document.removeEventListener('click', handleFirstClick);
     };
   }, []);
+
+  // Silently refresh push subscription for the logged-in user when preference is ON
+  useEffect(() => {
+    if (!currentUser?._id) return;
+    if (!getPushPreference(currentUser._id)) return;
+    if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+
+    registerPushSubscription().catch(() => {});
+  }, [currentUser?._id]);
+
+  // Track refs needed by service worker messaging and deep links
+  const keyStatusRef = useRef(keyState.status);
+  const conversationsLoadingRef = useRef(conversationsLoading);
+  const pendingChatIdRef = useRef(null);
+  const handleSelectConversationRef = useRef(null);
+
+  useEffect(() => {
+    keyStatusRef.current = keyState.status;
+  }, [keyState.status]);
+
+  useEffect(() => {
+    conversationsLoadingRef.current = conversationsLoading;
+  }, [conversationsLoading]);
+
+  // Listen for service worker active-chat queries and notification deep-link clicks
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+
+    const handleSwMessage = (event) => {
+      const msg = event.data;
+      if (!msg || typeof msg !== 'object') return;
+
+      if (msg.type === 'GET_ACTIVE_CHAT') {
+        const reply = {
+          conversationId: selectedConversationRef.current?._id?.toString() || null,
+          visible: document.visibilityState === 'visible',
+          focused: document.hasFocus(),
+        };
+        if (event.ports && event.ports[0]) {
+          event.ports[0].postMessage(reply);
+        }
+        return;
+      }
+
+      if (msg.type === 'OPEN_CHAT' && isValidChatId(msg.conversationId)) {
+        const targetId = msg.conversationId.trim();
+        if (keyStatusRef.current === 'ready' && !conversationsLoadingRef.current) {
+          const matched = conversationsRef.current.find(
+            (c) => (c._id || c.id)?.toString() === targetId
+          );
+          if (matched) {
+            handleSelectConversationRef.current?.(matched);
+            return;
+          }
+          api
+            .get('/conversations')
+            .then((res) => {
+              const list = Array.isArray(res.data) ? res.data : [];
+              return decryptConversationList(list, currentUserRef.current?._id);
+            })
+            .then((decrypted) => {
+              setConversations(decrypted);
+              const found = decrypted.find((c) => (c._id || c.id)?.toString() === targetId);
+              if (found) {
+                handleSelectConversationRef.current?.(found);
+              }
+            })
+            .catch(() => {});
+        } else {
+          pendingChatIdRef.current = targetId;
+        }
+      }
+    };
+
+    navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+    };
+  }, []);
+
+  // Apply ?chat=<id> or post-login/SW deep link after E2EE keys and conversations are ready
+  useEffect(() => {
+    if (keyState.status !== 'ready' || conversationsLoading) return;
+
+    const params = new URLSearchParams(location.search);
+    const hasChatParam = params.has('chat');
+    const urlChatId = params.get('chat');
+
+    let storedChatId = null;
+    try {
+      storedChatId = sessionStorage.getItem(PENDING_CHAT_STORAGE_KEY);
+      if (storedChatId) {
+        sessionStorage.removeItem(PENDING_CHAT_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+
+    const candidateId = [urlChatId, pendingChatIdRef.current, storedChatId].find(isValidChatId);
+    pendingChatIdRef.current = null;
+
+    if (candidateId) {
+      const targetId = candidateId.trim();
+      const matched = conversationsRef.current.find(
+        (c) => (c._id || c.id)?.toString() === targetId
+      );
+      if (matched) {
+        handleSelectConversationRef.current?.(matched);
+      } else {
+        api
+          .get('/conversations')
+          .then((res) => {
+            const list = Array.isArray(res.data) ? res.data : [];
+            return decryptConversationList(list, currentUserRef.current?._id);
+          })
+          .then((decrypted) => {
+            setConversations(decrypted);
+            const found = decrypted.find((c) => (c._id || c.id)?.toString() === targetId);
+            if (found) {
+              handleSelectConversationRef.current?.(found);
+            }
+          })
+          .catch(() => {});
+      }
+    }
+
+    if (hasChatParam) {
+      params.delete('chat');
+      const nextSearch = params.toString();
+      navigate(nextSearch ? `/home?${nextSearch}` : '/home', { replace: true });
+    }
+  }, [keyState.status, conversationsLoading, location.search, navigate]);
 
   // update document title with unread count from active unmuted chats only
   useEffect(() => {
@@ -677,7 +817,8 @@ function Home() {
           const title = isGroup ? targetConvo.name || 'Group' : senderName;
           const messagePreview = getAttachmentPreview(incomingWithStar) || 'Sent a message';
           const body = isGroup ? `${senderName}: ${messagePreview}` : messagePreview;
-          const notification = new Notification(title, { body });
+          const tag = targetConvo?._id ? `chat-${targetConvo._id}` : 'chat-general';
+          const notification = new Notification(title, { body, tag });
           notification.onclick = () => {
             window.focus();
             if (targetConvo) {
@@ -1149,6 +1290,9 @@ function Home() {
       );
     });
   };
+  useEffect(() => {
+    handleSelectConversationRef.current = handleSelectConversation;
+  });
 
   // Emit optimistic message over socket with 8s timeout and duplicate-safe clientId
   const emitOptimisticMessage = (tempMessage) => {
@@ -1637,8 +1781,16 @@ function Home() {
     }
   };
 
-  // handle user logout (keeps server key backup intact and clears in-memory derived keys)
-  const handleLogout = () => {
+  // handle user logout (unsubscribes current device push before clearing JWT, keeps server key backup intact)
+  const handleLogout = async () => {
+    try {
+      await Promise.race([
+        unsubscribePush(),
+        new Promise((resolve) => setTimeout(resolve, 2000)),
+      ]);
+    } catch {
+      // Proceed with logout even if push unsubscribe fails
+    }
     clearDrafts();
     clearE2eeMemoryCaches();
     clearKeyBackupMemory();
@@ -1924,6 +2076,7 @@ function Home() {
           onUnblock={handleUnblock}
           onClose={() => setMyProfileOpen(false)}
           onUserChange={handleUserChange}
+          onNotify={showToast}
         />
       )}
 

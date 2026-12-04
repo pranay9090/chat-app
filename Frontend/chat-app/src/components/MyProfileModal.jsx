@@ -14,6 +14,7 @@ import {
   Monitor,
   ChevronDown,
   Lock,
+  Bell,
 } from 'lucide-react';
 import api from '../api/api';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
@@ -21,6 +22,12 @@ import Avatar from './Avatar';
 import ConfirmModal from './ConfirmModal';
 import ChangePasswordModal from './ChangePasswordModal';
 import { resizeImage } from '../utils/imageHelpers';
+import {
+  getPushStatus,
+  registerPushSubscription,
+  unsubscribePush,
+  setPushPreference,
+} from '../utils/pushNotifications';
 import './MyProfileModal.css';
 
 const DEFAULT_ABOUT = 'Hey there! I am using Chat App';
@@ -34,6 +41,7 @@ function MyProfileModal({
   onUnblock,
   onClose,
   onUserChange,
+  onNotify,
 }) {
   const [editingName, setEditingName] = useState(false);
   const [nameInput, setNameInput] = useState(user?.name || '');
@@ -47,6 +55,8 @@ function MyProfileModal({
   const [blockedList, setBlockedList] = useState([]);
   const [loadingBlocked, setLoadingBlocked] = useState(false);
   const [warningMessage, setWarningMessage] = useState('');
+  const [pushStatus, setPushStatus] = useState('off');
+  const [pushBusy, setPushBusy] = useState(false);
   const { copiedField, handleCopy } = useCopyFeedback();
   const fileInputRef = useRef(null);
 
@@ -77,6 +87,17 @@ function MyProfileModal({
     document.addEventListener('click', handleDocClick, { once: true });
     return () => document.removeEventListener('click', handleDocClick);
   }, [photoMenuOpen]);
+
+  // Load current push notification status
+  useEffect(() => {
+    let active = true;
+    getPushStatus(user?._id).then((status) => {
+      if (active) setPushStatus(status);
+    });
+    return () => {
+      active = false;
+    };
+  }, [user?._id]);
 
   if (!user) return null;
 
@@ -168,6 +189,61 @@ function MyProfileModal({
       setLoadingBlocked(false);
     }
   };
+
+  // Toggle background push notifications for this browser/device
+  const handleTogglePush = async () => {
+    if (pushBusy || pushStatus === 'unsupported' || pushStatus === 'blocked') return;
+
+    const userId = user?._id;
+    const turningOn = pushStatus !== 'on';
+    setPushBusy(true);
+    try {
+      if (turningOn) {
+        const result = await registerPushSubscription();
+        if (result.status === 'denied') {
+          setPushPreference(userId, false);
+          setPushStatus(await getPushStatus(userId));
+          const msg = 'Notification permission denied. Enable notifications in browser settings.';
+          if (onNotify) {
+            onNotify(msg, 'error');
+          } else {
+            setWarningMessage(msg);
+          }
+          return;
+        }
+        if (result.status === 'subscribed') {
+          setPushPreference(userId, true);
+          setPushStatus('on');
+        }
+      } else {
+        await unsubscribePush();
+        setPushPreference(userId, false);
+        setPushStatus('off');
+      }
+    } catch (error) {
+      if (turningOn) {
+        setPushPreference(userId, false);
+      }
+      setPushStatus(await getPushStatus(userId));
+      const msg = error.response?.data?.message || 'Failed to update notification settings';
+      if (onNotify) {
+        onNotify(msg, 'error');
+      } else {
+        setWarningMessage(msg);
+      }
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const pushStatusLabel =
+    pushStatus === 'on'
+      ? 'On'
+      : pushStatus === 'blocked'
+        ? 'Blocked in browser'
+        : pushStatus === 'unsupported'
+          ? 'Unsupported'
+          : 'Off';
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -422,6 +498,27 @@ function MyProfileModal({
               </div>
             </div>
           )}
+
+          <div className="my-profile-push-box">
+            <div className="my-profile-push-copy">
+              <span className="my-profile-push-title">
+                <Bell size={14} strokeWidth={1.75} aria-hidden="true" />
+                <span>Notifications</span>
+              </span>
+              <span className="my-profile-push-status">{pushStatusLabel}</span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={pushStatus === 'on'}
+              aria-label="Push notifications"
+              className={`my-push-switch ${pushStatus === 'on' ? 'is-on' : ''}`}
+              onClick={handleTogglePush}
+              disabled={pushBusy || pushStatus === 'unsupported' || pushStatus === 'blocked'}
+            >
+              <span className="my-push-switch-thumb" />
+            </button>
+          </div>
 
           <button
             type="button"
